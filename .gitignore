@@ -1,0 +1,57 @@
+# Python virtual environments & caches
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Personal chat history, long-term memory, databases & user workspace
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Secrets, tokens & local environment configuration
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.token
+*secret*
+*credentials*
+
+# Runtime logs & temporary files
+logs/
+*.log
+tmp/
+temp/
+*.tmp
+*.bak
+
+# Local testing tools & unrelated private notes
+/.tools/
+/LocalLab-Antigravity.md
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Generated distributions, local project notes and exported interview answers
+/发布/
+/docs/progress_summary.md
+/圣诞前夜-我的回答*.txt

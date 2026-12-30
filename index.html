@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>圣诞前夜 · 第一次访谈</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#faf6eb;color:#173f37;font:17px/1.75 system-ui}header{background:#103e36;color:ivory;overflow:hidden}section,main{max-width:740px;margin:auto;padding:36px 24px}section{position:relative}svg{position:absolute;right:0;top:0;width:26%;height:100%}b{letter-spacing:3px;color:#ffcf85;font-size:14px}h1{font: bold clamp(25px,5vw,42px)/1.4 serif;margin:32px 0 12px}header p{max-width:75%;margin:0}label{display:block;font-weight:bold;margin:24px 0 8px}textarea,button{font:inherit;border-radius:8px;padding:12px}textarea{width:100%;background:#fffef9;border:1px solid #abbdb2;color:inherit}button{border:none;background:#145849;color:white;cursor:pointer;padding:11px 23px;margin-top:16px}small{color:#52695f}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}a{color:inherit}
+</style>
+<header><section><b>✦ 圣诞前夜　/　访谈 01</b>
+<svg viewBox="0 0 160 260" aria-hidden="true"><path fill="#faca80" d="M85 27Q86 62 110 65Q86 67 85 104Q83 67 60 65Q83 62 85 27"/><path fill="#327460" d="M78 114L34 182H51L11 235H145L105 182H122Z"/><path fill="#84ae92" d="M110 153L46 260H174Z"/><path fill="#fff2ce" d="M50 183L2 260H98Z"/><g fill="ivory"><circle cx="25" cy="85" r="2"/><circle cx="135" cy="122" r="3"/><circle cx="119" cy="34" r="2"/></g></svg>
+<h1>最近，哪件事<br>花了你不少时间？</h1>
+<p>我们想知道 AI 在哪里能帮上忙。没用过 AI，也欢迎讲讲自己的做法。</p></section></header>
+<main><small>离线试填 · 只需回答第一题。请省略姓名、单位和私密信息。页面不会上传回答，离开前请自行保存。</small>
+<form autocomplete="off">
+<label for="one">01　当时你想做什么？</label>
+<textarea id="one" rows="2" required placeholder="比如，从几条改过时间的通知里找出最后的截止日期。"></textarea>
+<label for="two">02　你怎么做的？哪一步最费劲？</label>
+<textarea id="two" rows="3"></textarea>
+<label for="three">03　当时考虑过用 AI 吗？为什么？</label>
+<textarea id="three" rows="2"></textarea>
+<label for="four">04　如果能改进一个地方，你希望改什么？</label>
+<textarea id="four" rows="2"></textarea>
+<button>预览回答</button></form>
+<div hidden><pre></pre><small>下载只会保存到你的设备。若愿意分享，请检查内容后自行交给访谈人。</small><br><a download="圣诞前夜-我的回答.txt">下载文本</a></div></main>
+<script>
+const form=document.querySelector('form'), panel=document.querySelector('main div'), link=document.querySelector('a'), first=form.querySelector('textarea')
+form.oninput=()=>{panel.hidden=true;first.setCustomValidity('')}
+form.onsubmit=e=>{
+ e.preventDefault()
+ if(!first.value.trim()){first.setCustomValidity('请简单写下想做的事');first.reportValidity();return}
+ const answer=Array.from(form.querySelectorAll('textarea')).filter(t=>t.value.trim()).map(t=>t.labels[0].textContent+'\n'+t.value.trim()).join('\n\n')
+ panel.querySelector('pre').textContent=answer
+ link.href='data:text/plain;charset=utf-8,'+encodeURIComponent(answer)
+ panel.hidden=false
+ panel.scrollIntoView({block:'nearest'})
+}
+</script></html>
