@@ -470,7 +470,7 @@ def ocr_pdf_bytes(
     for pno in selected_pages:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("PDF OCR 识别已取消")
-        raw_txt = (reader.pages[pno - 1].extract_text() or "").strip()
+        raw_txt = (reader.pages[pno - 1].extract_text() or "").replace("\x00", "").strip()
         native_texts[pno] = raw_txt
         if len(raw_txt) < sparse_threshold:
             pages_needing_ocr.append(pno)

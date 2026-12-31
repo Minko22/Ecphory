@@ -344,6 +344,15 @@ class DocumentParsingUnitTest(unittest.TestCase):
         self.assertTrue(pos1 < pos2 < pos10)
         self.assertIn("开场强调预算上限", parsed.text)
 
+    def test_pdf_extraction_removes_embedded_nuls_without_losing_text_or_spacing(self):
+        from unittest.mock import patch
+
+        pdf = _make_pdf_bytes(["Sample"])
+        with patch("pypdf.PageObject.extract_text", return_value="\x00会\x00议\x00纪\x00要\n\x00研\x00发\x00部 Q2"):
+            parsed = parse_bytes(pdf, "notes.pdf")
+        self.assertIn("会议纪要\n研发部 Q2", parsed.text)
+        self.assertNotIn("\x00", parsed.text)
+
     def test_pdf_parsing_text_scanned_warning_and_encrypted_rejection(self):
         pdf_bytes = _make_pdf_bytes(["Budget Report Page 1 Total 5000", "Action Items Page 2 Deadline Friday"])
         parsed = parse_bytes(pdf_bytes, "report.pdf")

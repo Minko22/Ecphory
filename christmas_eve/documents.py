@@ -960,7 +960,7 @@ def parse_pdf(data: bytes, filename: str) -> ParsedDocument:
 
     for idx in range(pages_to_read):
         try:
-            page_text = (reader.pages[idx].extract_text() or "").strip()
+            page_text = (reader.pages[idx].extract_text() or "").replace("\x00", "").strip()
         except Exception:
             page_text = ""
         non_ws_chars += len(re.sub(r"\s+", "", page_text))
