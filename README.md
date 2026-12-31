@@ -1,5 +1,6 @@
 # Ecphory Harness · 圣诞前夜（Christmas Eve）
 
+[![CI](https://github.com/Minko22/Ecphory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Minko22/Ecphory/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 
 **让每个人都能用上先进的人工智能。**
@@ -90,6 +91,8 @@ py -3.12 -m venv .venv
 在新对话页点击「查看记忆更新示例」。弹窗中的对话与「已更新记忆」提示只用于演示，不会调用模型，也不会生成对话、长期记忆或待确认建议。关闭后可以正常聊天，真正发送的消息仍遵循你的记忆设置。
 
 ### 运行测试
+
+点击页首的 CI 徽章可以查看自动测试结果。每次向 main 提交代码或发起合并请求时，GitHub 都会在独立的 Linux 环境运行下方第一条命令。两项仅适用于 Windows 的原生 OCR 测试会在 Linux 上跳过。发布前请在装有中文 OCR 语言包的 Windows 电脑上复测，并单独验证真实模型。
 
 第一条测试无需模型。后两条用临时目录分别验证真实模型遵守已保存的偏好（回复末尾附带 7319），以及列文件、读会议记录和拒绝写入。可将示例标签换成 ollama list 中的完整名称。
 
