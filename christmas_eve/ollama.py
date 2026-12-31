@@ -99,6 +99,7 @@ class Ollama:
         messages: list[dict[str, Any]],
         *,
         num_ctx: int | None = None,
+        num_predict: int | None = None,
         think: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         capabilities: list[str] | None = None,
@@ -109,8 +110,13 @@ class Ollama:
             "messages": messages,
             "stream": True,
         }
+        options: dict[str, Any] = {}
         if num_ctx is not None:
-            payload["options"] = {"num_ctx": int(num_ctx)}
+            options["num_ctx"] = int(num_ctx)
+        if num_predict is not None:
+            options["num_predict"] = int(num_predict)
+        if options:
+            payload["options"] = options
         if think is not None and (capabilities is None or "thinking" in capabilities):
             payload["think"] = bool(think)
         if tools and (capabilities is None or "tools" in capabilities):
@@ -126,10 +132,16 @@ class Ollama:
                 if cancel_event is not None:
                     next_task = asyncio.create_task(line_iter.__anext__())
                     cancel_task = asyncio.create_task(cancel_event.wait())
-                    done, pending = await asyncio.wait(
-                        {next_task, cancel_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
+                    try:
+                        done, pending = await asyncio.wait(
+                            {next_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except asyncio.CancelledError:
+                        # Preemption may arrive before either side of the stream read finishes.
+                        next_task.cancel()
+                        cancel_task.cancel()
+                        await asyncio.gather(next_task, cancel_task, return_exceptions=True)
+                        raise
                     for task in pending:
                         task.cancel()
                     if cancel_task in done and cancel_event.is_set():
@@ -198,7 +210,7 @@ class MockModel:
                 provider="mock",
                 trust_zone="mock",
                 execution_location=self.execution_location,
-                capabilities=["completion", "thinking", "tools"],
+                capabilities=["completion", "thinking", "tools", "vision"],
             )
         ]
 
@@ -211,6 +223,7 @@ class MockModel:
         messages: list[dict[str, Any]],
         *,
         num_ctx: int | None = None,
+        num_predict: int | None = None,
         think: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         capabilities: list[str] | None = None,
@@ -221,13 +234,24 @@ class MockModel:
         tool_names = {t["function"]["name"] for t in (tools or [])}
 
         latest_user_text = ""
+        latest_user_images: list[str] = []
         for msg in reversed(messages):
             if msg.get("role") == "user":
                 latest_user_text = str(msg.get("content", ""))
+                imgs = msg.get("images")
+                if isinstance(imgs, list):
+                    latest_user_images = [str(x) for x in imgs if x]
                 break
 
         req_match = re.search(r"<user_request>\s*(.*?)\s*</user_request>", latest_user_text, re.S)
         req_text = req_match.group(1).strip() if req_match else latest_user_text.strip()
+        docs_match = re.search(r"<attached_documents[^>]*>(.*?)</attached_documents>", latest_user_text, re.S)
+        docs_block = docs_match.group(1).strip() if docs_match else ""
+        nb_match = re.search(r'<notebook_sources[^>]*notebook="([^"]*)"[^>]*>(.*?)</notebook_sources>', latest_user_text, re.S)
+        nb_title = nb_match.group(1).strip() if nb_match else ""
+        nb_block = nb_match.group(2).strip() if nb_match else ""
+        imgs_match = re.search(r"<attached_images[^>]*>(.*?)</attached_images>", latest_user_text, re.S)
+        imgs_block = imgs_match.group(1).strip() if imgs_match else ""
 
         # --- Codex Multi-Step Workspace Simulation ---
         tool_msgs = [str(m.get("content", "")) for m in messages if m.get("role") == "tool"]
@@ -414,6 +438,23 @@ class MockModel:
             )
         elif tool_msgs:
             reply = f"【模拟模式 · 已结合工具结果】\n工具返回：{tool_msgs[-1]}\n针对你的问题「{req_text[:60]}」已处理完成。"
+        elif nb_block:
+            snippet = re.sub(r"\s+", " ", nb_block)[:260]
+            reply = (
+                f"【笔记本「{nb_title}」· 离线模拟基于资料回答】\n"
+                f"- 已参考笔记本来源（含 [来源1]）：{snippet}\n"
+                f"- 针对你的问题「{req_text[:100]}」：以上结论均取自当前已勾选的资料来源；未提及的细节标为「资料中未提及」。"
+            )
+        elif docs_block or latest_user_images:
+            parts: list[str] = ["【离线模拟 · 已读取附带的多模态材料】"]
+            if docs_block:
+                snippet = re.sub(r"\s+", " ", docs_block)[:220]
+                parts.append(f"- 文档解析片段：{snippet}")
+            if latest_user_images:
+                img_note = imgs_block.replace("\n", "；") if imgs_block else f"共 {len(latest_user_images)} 张图片"
+                parts.append(f"- 收到视觉图片（{len(latest_user_images)} 张）：{img_note}")
+            parts.append(f"- 你的问题：{req_text[:120]}")
+            reply = "\n".join(parts)
         elif any(k in req_text for k in ("什么模型", "你是谁", "运行在哪")):
             reply = f"我当前是离线模拟模型「{MOCK_MODEL_ID}」，运行在「{self.execution_location}」，用于零显存验证全部护栏与审批流程。"
         else:

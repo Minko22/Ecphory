@@ -51,7 +51,9 @@ desktop.ini
 .vscode/
 .idea/
 
-# Generated distributions, local project notes and exported interview answers
+# Generated distributions, personal backup packages, local project notes and exported interview answers
 /发布/
+*personal-backup*.zip
+ecphory-*-personal.json
 /docs/progress_summary.md
 /圣诞前夜-我的回答*.txt

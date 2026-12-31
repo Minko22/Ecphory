@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import difflib
 import json
 import operator
@@ -15,6 +16,24 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
+
+from christmas_eve.document_export import ExportFormat, SheetData, export_document_bytes
+from christmas_eve.table_analysis import (
+    AnalysisOperation,
+    FilterCondition,
+    TableAnalysisSpec,
+    analyze_table_bytes,
+)
+from christmas_eve.documents import (
+    LEGACY_OFFICE_HINTS,
+    MAX_DOCUMENT_BYTES,
+    is_binary_non_patchable,
+    is_image_file,
+    is_office_document,
+    parse_file_path,
+)
+
+BINARY_SNAPSHOT_PREFIX = "__binary_b64__:"
 
 MAX_TOOL_OUTPUT_CHARS = 6000
 MAX_TEXT_FILE_BYTES = 512_000
@@ -177,6 +196,10 @@ class ToolRuntimeContext:
     session_id: str = ""
     run_id: str = ""
     record_change: Callable[..., str] | None = None
+    get_attachment: Callable[[str], Any] | None = None
+    authorized_attachments: list[Any] = field(default_factory=list)
+    expired_tabular_names: list[str] = field(default_factory=list)
+    search_history: Callable[..., dict[str, Any]] | None = None
     plan_steps: list[dict[str, str]] = field(default_factory=list)
 
 
@@ -316,6 +339,66 @@ class SaveDraftArgs(BaseModel):
     content: str = Field(min_length=1, max_length=20000, description="要保存的草稿文本")
 
 
+class OfficeSheetArg(BaseModel):
+    name: str = Field(default="工作表1", max_length=31, description="工作表名称")
+    headers: list[str] = Field(default_factory=list, max_length=80, description="表头列名列表")
+    rows: list[list[Any]] = Field(default_factory=list, max_length=5000, description="数据行列表")
+
+
+class SearchHistoryArgs(BaseModel):
+    query: str = Field(
+        default="",
+        max_length=160,
+        description="要在当前会话历史原文及已持久化附件文字中检索的关键词、数字、代号或短语（mode='search' 时使用）",
+    )
+    mode: Literal["search", "range", "around"] = Field(
+        default="search",
+        description="检索模式：search（按关键词回查原文与附件文字）/ range（按消息序号区间查看，如最初几条）/ around（查看指定 message_id 前后原文）",
+    )
+    start_turn: int | None = Field(default=None, ge=1, description="mode='range' 时的起始消息序号（从 1 开始）")
+    end_turn: int | None = Field(default=None, ge=1, description="mode='range' 时的结束消息序号（含）")
+    message_id: str | None = Field(default=None, max_length=64, description="mode='around' 时的目标消息 ID")
+    limit: int = Field(default=5, ge=1, le=8, description="最多返回的匹配条数")
+
+
+class AnalyzeTableArgs(BaseModel):
+    path: str | None = Field(default=None, max_length=200, description="工作区 Excel(.xlsx) 或 CSV/TSV 相对路径，同名时可用 ./文件名 指定工作区文件。与 attachment_id 二选一")
+    attachment_id: str | None = Field(default=None, max_length=120, description="优先传入本轮或本会话已上传表格附件的唯一 attachment_id（见附件标题中的 attachment_id=\"att_...\"；仅存在唯一表格附件时可留空自动定位）")
+    operation: AnalysisOperation = Field(
+        default="overview",
+        description="分析操作：overview(概览) / summary_stats(求和均值最值) / group_by(分类汇总与占比) / filter_sort(筛选排序) / deduplicate(去重) / null_stats(空值统计) / change_rate(变化率)",
+    )
+    sheet_name: str | None = Field(default=None, max_length=120, description="Excel 工作表名或 1 开始的序号，默认第 1 个工作表")
+    group_by: list[str] = Field(default_factory=list, max_length=6, description="分类汇总的分组列名列表")
+    metric_columns: list[str] = Field(default_factory=list, max_length=20, description="需要汇总计算的数值列名列表")
+    aggregations: list[Literal["sum", "avg", "min", "max", "count"]] = Field(
+        default_factory=lambda: ["sum", "avg", "count"], description="聚合方式"
+    )
+    filters: list[FilterCondition] = Field(default_factory=list, max_length=12, description="筛选条件列表")
+    sort_by: str | None = Field(default=None, max_length=120, description="排序列名")
+    sort_order: Literal["asc", "desc"] = Field(default="desc", description="asc 或 desc")
+    dedup_columns: list[str] = Field(default_factory=list, max_length=20, description="去重依据列名")
+    base_column: str | None = Field(default=None, max_length=120, description="变化率计算的基准列")
+    compare_column: str | None = Field(default=None, max_length=120, description="变化率计算的对比列")
+    label_column: str | None = Field(default=None, max_length=120, description="变化率计算的行标识列")
+    limit: int = Field(default=30, ge=1, le=200, description="返回预览行数上限（实际计算始终基于全量数据）")
+
+
+class CreateOfficeDocArgs(BaseModel):
+    path: str = Field(
+        min_length=1,
+        max_length=200,
+        description="相对工作区的文件路径，必须以 .docx / .xlsx / .pdf / .csv / .md / .txt 结尾，例如 会议纪要.docx",
+    )
+    title: str = Field(default="", max_length=120, description="文档标题（可选）")
+    content: str = Field(default="", max_length=120_000, description="Markdown 格式的正文内容（用于 docx/pdf/md/txt，或含 Markdown 表格的 xlsx/csv）")
+    sheets: list[OfficeSheetArg] = Field(
+        default_factory=list,
+        max_length=20,
+        description="结构化工作表数据（用于生成多工作表 Excel .xlsx 或 .csv）",
+    )
+
+
 # --- Safe Calculator Helpers ---
 
 _BINARY_OPS = {
@@ -376,6 +459,45 @@ async def _tool_read_file(args: ReadFileArgs, ctx: ToolRuntimeContext) -> ToolOu
     target, rel = ctx.workspace.resolve_path(args.path)
     if not target.exists() or not target.is_file():
         raise ValueError(f"文件不存在：{rel}")
+
+    ext = target.suffix.lower()
+    if ext in LEGACY_OFFICE_HINTS or is_office_document(target) or is_image_file(target):
+        parsed = parse_file_path(target)
+        if parsed.kind == "image":
+            return ToolOutcome(
+                output=json.dumps(
+                    {
+                        "path": rel,
+                        "kind": "image",
+                        "summary": parsed.summary,
+                        "meta": parsed.meta,
+                        "note": "这是图片文件。若要让模型直接识别图像画面，请在预览中点「附带到对话」或直接拖入对话框（需使用支持视觉的本机模型）。",
+                    },
+                    ensure_ascii=False,
+                ),
+                rel_path=rel,
+            )
+        lines = parsed.text.splitlines()
+        start = max(1, args.start_line)
+        end = min(len(lines), max(start, args.end_line)) if lines else 0
+        numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)] if end >= start and lines else []
+        return ToolOutcome(
+            output=json.dumps(
+                {
+                    "path": rel,
+                    "kind": "document",
+                    "summary": parsed.summary,
+                    "warnings": parsed.warnings,
+                    "meta": parsed.meta,
+                    "total_lines": len(lines),
+                    "shown_range": [start, end] if lines else [0, 0],
+                    "content": "\n".join(numbered),
+                },
+                ensure_ascii=False,
+            ),
+            rel_path=rel,
+        )
+
     if target.stat().st_size > MAX_TEXT_FILE_BYTES:
         raise ValueError(f"文件过大（>{MAX_TEXT_FILE_BYTES // 1024}KB），请分段或缩小文件后读取")
     text = target.read_text(encoding="utf-8", errors="replace")
@@ -403,14 +525,29 @@ async def _tool_search_files(args: SearchFilesArgs, ctx: ToolRuntimeContext) -> 
         raise ValueError(f"搜索目录不存在：{args.path}")
     needle = args.query.lower()
     hits: list[dict[str, Any]] = []
+    office_scanned = 0
     for item in ctx.workspace.list_tree(args.path, max_depth=4, max_entries=200):
-        if item["type"] != "file" or item.get("size_bytes", 0) > MAX_TEXT_FILE_BYTES:
+        if item["type"] != "file":
             continue
         fp = ctx.workspace.root / item["path"]
-        try:
-            text = fp.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        size_bytes = item.get("size_bytes", 0)
+        if is_image_file(fp) or fp.suffix.lower() in LEGACY_OFFICE_HINTS:
             continue
+        if is_office_document(fp):
+            if size_bytes > MAX_DOCUMENT_BYTES or office_scanned >= 25:
+                continue
+            office_scanned += 1
+            try:
+                text = parse_file_path(fp).text
+            except Exception:
+                continue
+        else:
+            if size_bytes > MAX_TEXT_FILE_BYTES:
+                continue
+            try:
+                text = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             if needle in line.lower():
                 hits.append({"path": item["path"], "line": lineno, "text": line.strip()[:160]})
@@ -425,6 +562,8 @@ async def _tool_search_files(args: SearchFilesArgs, ctx: ToolRuntimeContext) -> 
 
 def _preview_write_file(args: WriteFileArgs, ctx: ToolRuntimeContext) -> ToolPreview:
     target, rel = ctx.workspace.resolve_path(args.path)
+    if is_binary_non_patchable(rel):
+        raise ValueError("暂不支持通过纯文本工具直接覆写 Word/Excel/PPT/PDF 或图片，请改为保存为 .md / .txt / .csv 等文本文件。")
     before = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
     action_cn = "覆盖写入已有文件" if before is not None else "新建文件"
     diff = make_unified_diff(rel, before, args.content)
@@ -433,6 +572,8 @@ def _preview_write_file(args: WriteFileArgs, ctx: ToolRuntimeContext) -> ToolPre
 
 async def _tool_write_file(args: WriteFileArgs, ctx: ToolRuntimeContext) -> ToolOutcome:
     target, rel = ctx.workspace.resolve_path(args.path)
+    if is_binary_non_patchable(rel):
+        raise ValueError("暂不支持通过纯文本工具直接覆写 Word/Excel/PPT/PDF 或图片，请改为保存为 .md / .txt / .csv 等文本文件。")
     existed = target.is_file()
     before = target.read_text(encoding="utf-8", errors="replace") if existed else None
     diff = make_unified_diff(rel, before, args.content)
@@ -464,6 +605,8 @@ async def _tool_write_file(args: WriteFileArgs, ctx: ToolRuntimeContext) -> Tool
 
 def _preview_apply_patch(args: ApplyPatchArgs, ctx: ToolRuntimeContext) -> ToolPreview:
     target, rel = ctx.workspace.resolve_path(args.path)
+    if is_binary_non_patchable(rel):
+        raise ValueError("暂不支持直接对 Word/Excel/PPT/PDF 或图片执行局部文本补丁修改，请改为新建 .md 或文本文件。")
     if not target.is_file():
         raise ValueError(f"无法局部修改，文件不存在：{rel}")
     before = target.read_text(encoding="utf-8", errors="replace")
@@ -477,6 +620,8 @@ def _preview_apply_patch(args: ApplyPatchArgs, ctx: ToolRuntimeContext) -> ToolP
 
 async def _tool_apply_patch(args: ApplyPatchArgs, ctx: ToolRuntimeContext) -> ToolOutcome:
     target, rel = ctx.workspace.resolve_path(args.path)
+    if is_binary_non_patchable(rel):
+        raise ValueError("暂不支持直接对 Word/Excel/PPT/PDF 或图片执行局部文本补丁修改，请改为新建 .md 或文本文件。")
     if not target.is_file():
         raise ValueError(f"无法局部修改，文件不存在：{rel}")
     before = target.read_text(encoding="utf-8", errors="replace")
@@ -541,6 +686,321 @@ async def _tool_delete_file(args: DeleteFileArgs, ctx: ToolRuntimeContext) -> To
         change_id=change_id,
         rel_path=rel,
     )
+
+
+def _encode_binary_snapshot(data: bytes | None) -> str | None:
+    if data is None:
+        return None
+    if len(data) > 12 * 1024 * 1024:
+        return None
+    return BINARY_SNAPSHOT_PREFIX + base64.b64encode(data).decode("ascii")
+
+
+def _resolve_office_format(rel_path: str) -> ExportFormat:
+    ext = Path(rel_path).suffix.lower().lstrip(".")
+    if ext not in ("docx", "xlsx", "pdf", "csv", "md", "txt"):
+        raise ValueError("create_office_document 仅支持生成 .docx / .xlsx / .pdf / .csv / .md / .txt 文件。")
+    return ext  # type: ignore[return-value]
+
+
+def _preview_create_office_document(args: CreateOfficeDocArgs, ctx: ToolRuntimeContext) -> ToolPreview:
+    target, rel = ctx.workspace.resolve_path(args.path)
+    fmt = _resolve_office_format(rel)
+    existed = target.is_file()
+    action_cn = f"覆盖已有办公文档（原文件 {target.stat().st_size} 字节，将自动保留撤销备份）" if existed else "新建办公文档"
+    lines = [
+        f"目标文件：{rel}（格式：.{fmt}）",
+        f"标题：{args.title or Path(rel).stem}",
+    ]
+    if args.sheets:
+        for sh in args.sheets[:5]:
+            lines.append(f"- 工作表「{sh.name}」：{len(sh.headers)} 列，{len(sh.rows)} 行")
+    if args.content.strip():
+        snippet = args.content.strip()[:500]
+        lines.append("\n正文预览：\n" + snippet + ("…" if len(args.content.strip()) > 500 else ""))
+    return ToolPreview(summary=f"{action_cn}：{rel}", diff_preview="\n".join(lines), rel_path=rel)
+
+
+async def _tool_create_office_document(args: CreateOfficeDocArgs, ctx: ToolRuntimeContext) -> ToolOutcome:
+    target, rel = ctx.workspace.resolve_path(args.path)
+    fmt = _resolve_office_format(rel)
+    sheets = [SheetData(name=s.name, headers=list(s.headers), rows=[list(r) for r in s.rows]) for s in args.sheets] or None
+    title = args.title.strip() or Path(rel).stem
+    _, mime, raw_bytes = export_document_bytes(
+        fmt,
+        title=title,
+        markdown_content=args.content,
+        sheets=sheets,
+    )
+    existed = target.is_file()
+    before_bytes = target.read_bytes() if existed else None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(raw_bytes)
+    preview_text = f"{'覆盖' if existed else '新建'} {rel}（.{fmt}，{len(raw_bytes)} 字节）"
+    change_id = None
+    if ctx.record_change:
+        change_id = ctx.record_change(
+            session_id=ctx.session_id,
+            run_id=ctx.run_id,
+            workspace_dir=str(ctx.workspace.root),
+            rel_path=rel,
+            action="edit" if existed else "create",
+            existed_before=existed,
+            before_content=_encode_binary_snapshot(before_bytes),
+            after_content=_encode_binary_snapshot(raw_bytes),
+            diff_preview=preview_text,
+        )
+    return ToolOutcome(
+        output=json.dumps(
+            {
+                "path": rel,
+                "format": fmt,
+                "mime_type": mime,
+                "action": "edit" if existed else "create",
+                "bytes": len(raw_bytes),
+                "change_id": change_id,
+            },
+            ensure_ascii=False,
+        ),
+        diff_preview=preview_text,
+        change_id=change_id,
+        rel_path=rel,
+    )
+
+
+def _is_tabular_att(att: Any) -> bool:
+    doc = getattr(att, "doc", None)
+    if not doc:
+        return False
+    return str(getattr(doc, "ext", "")).lower() in (".xlsx", ".csv", ".tsv")
+
+
+_EXPLICIT_FILE_EXT_RE = re.compile(r"\.[a-zA-Z0-9]{2,5}$")
+_PURE_VAGUE_TABLE_REF_RE = re.compile(
+    r"^(?:这|那|当前|刚才|刚刚|最新|刚)?(?:一份|份|个|张)?(?:上传的|附带的|用户的|刚上传的)?(?:表格|excel|csv|tsv|文件|附件|数据表?|文档)$",
+    re.IGNORECASE,
+)
+
+
+def _format_tabular_candidates(items: list[Any]) -> str:
+    parts = []
+    for idx, a in enumerate(items[:8], start=1):
+        summary = getattr(a.doc, "summary", "") or ""
+        detail = f"，{summary}" if summary else ""
+        parts.append(f"{idx}. 「{a.doc.filename}」(attachment_id={a.id}{detail})")
+    return "；".join(parts)
+
+
+def _looks_like_explicit_file_ref(ref: str) -> bool:
+    s = (ref or "").strip()
+    if not s:
+        return False
+    return bool(_EXPLICIT_FILE_EXT_RE.search(s) or "/" in s or "\\" in s or s.startswith("att_"))
+
+
+def _is_pure_vague_table_ref(ref: str) -> bool:
+    s = re.sub(r"\s+", "", (ref or "").strip())
+    if not s:
+        return True
+    if _looks_like_explicit_file_ref(s):
+        return False
+    return bool(_PURE_VAGUE_TABLE_REF_RE.fullmatch(s))
+
+
+def _is_workspace_path(ref: str) -> bool:
+    return "/" in ref or "\\" in ref or bool(re.match(r"^[a-zA-Z]:", ref))
+
+
+def _resolve_authorized_tabular_attachment(
+    ref: str | None,
+    ctx: ToolRuntimeContext,
+) -> Any | None:
+    """
+    Strictly resolve a tabular attachment ONLY from attachments authorized for this session/turn:
+    1. Always prioritize exact unique attachment_id (unknown att_* -> strict deny).
+    2. Pure vague deictic references ('', '这份表格', '刚刚上传的Excel') auto-select ONLY when
+       exactly 1 tabular attachment exists; multiple -> ask user to choose by attachment_id.
+    3. Explicit filenames: collect ALL exact matches — duplicate filenames ALWAYS raise an ambiguity
+       error instead of silently picking the first; non-existent explicit filenames ALWAYS error
+       instead of silently falling back to another attachment!
+    """
+    auth_list = list(ctx.authorized_attachments or [])
+    tabular_auth = [a for a in auth_list if _is_tabular_att(a)]
+
+    clean_ref = (ref or "").strip()
+    if _is_workspace_path(clean_ref):
+        raise ValueError(f"未找到附件「{clean_ref}」。工作区路径请用 path 指定，不能用同名附件代替。")
+    if not auth_list and ctx.get_attachment is not None and clean_ref:
+        return ctx.get_attachment(clean_ref)
+
+    # 1. Exact unique attachment_id match inside authorized list (highest priority!)
+    if clean_ref:
+        for a in auth_list:
+            if a.id == clean_ref:
+                return a
+        if clean_ref.startswith("att_") and not _EXPLICIT_FILE_EXT_RE.search(clean_ref):
+            if any(clean_ref in n for n in (ctx.expired_tabular_names or [])):
+                raise ValueError("该表格附件原始数据已过期，请重新上传后再分析。")
+            raise ValueError(f"未授权访问附件 {clean_ref}（该附件不属于当前对话或已过期）。")
+
+    # 2. Empty OR pure vague deictic reference (NO specific filename/extension!) -> ONLY when unique!
+    if _is_pure_vague_table_ref(clean_ref):
+        if len(tabular_auth) == 1:
+            return tabular_auth[0]
+        if len(tabular_auth) > 1:
+            cands = _format_tabular_candidates(tabular_auth)
+            raise ValueError(
+                f"当前对话中有多份表格附件（共 {len(tabular_auth)} 份：{cands}），无法自动判断要分析哪一份。"
+                "请使用唯一的 attachment_id 参数指定目标附件，或先向用户确认。"
+            )
+        if ctx.expired_tabular_names:
+            expired = "、".join(ctx.expired_tabular_names[:4])
+            raise ValueError(
+                f"之前上传的表格附件（{expired}）原始数据已从内存缓存过期释放，无法执行全量计算。请告知用户重新拖入或上传该表格，严禁根据预览编造统计数字。"
+            )
+        return None
+
+    # 3. Pure ordinal reference ("第一份", "第2份表格", "1") — ONLY when not an explicit filename/path!
+    if not _looks_like_explicit_file_ref(clean_ref):
+        cn_ord = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5}
+        m_ord = re.fullmatch(r"第\s*([1-9]|[一二三四五])\s*(?:份|个|张)?(?:表格|附件|文件|excel|csv)?", clean_ref, re.IGNORECASE)
+        if m_ord:
+            raw_n = m_ord.group(1)
+            idx = (int(raw_n) if raw_n.isdigit() else cn_ord.get(raw_n, 0)) - 1
+            if 0 <= idx < len(tabular_auth):
+                return tabular_auth[idx]
+            raise ValueError(f"当前对话共有 {len(tabular_auth)} 份表格附件，无法定位「{clean_ref}」。")
+        if clean_ref.isdigit():
+            idx = int(clean_ref) - 1
+            if 0 <= idx < len(tabular_auth):
+                return tabular_auth[idx]
+            raise ValueError(f"当前对话共有 {len(tabular_auth)} 份表格附件，序号 {clean_ref} 超出范围。")
+
+    # 4. Only a bare filename may identify an upload. Never strip a path prefix.
+    ref_low = clean_ref.lower()
+    exact_matches = [a for a in tabular_auth if str(a.doc.filename or "").lower() == ref_low]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        cands = _format_tabular_candidates(exact_matches)
+        raise ValueError(
+            f"当前对话中存在 {len(exact_matches)} 份同名表格「{clean_ref}」（{cands}），"
+            "请向用户确认或使用唯一的 attachment_id 参数指定，禁止默认选取第一份。"
+        )
+
+    # 5. Explicit filename/path that did NOT match any authorized attachment -> MUST error (NEVER fall back to another file!)
+    if _looks_like_explicit_file_ref(clean_ref):
+        if any(
+            ref_low == n.lower()
+            for n in (ctx.expired_tabular_names or [])
+        ):
+            raise ValueError(f"附件「{clean_ref}」的原始表格数据已过期释放，请重新上传后再分析（不可根据预览估算）。")
+        avail_hint = (
+            f"当前对话可用的表格附件为：{_format_tabular_candidates(tabular_auth)}。"
+            if tabular_auth
+            else "当前对话中没有可用的表格附件。"
+        )
+        raise ValueError(f"未找到指定的表格文件「{clean_ref}」。{avail_hint}请核对文件名或 attachment_id，禁止擅自改用其他文件计算。")
+
+    # 6. Partial non-extension name match (e.g. "销售明细" -> "2026销售明细.xlsx")
+    partial = [a for a in tabular_auth if ref_low in str(a.doc.filename or "").lower()]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        cands = _format_tabular_candidates(partial)
+        raise ValueError(f"「{clean_ref}」匹配到多份表格附件（{cands}），请使用唯一的 attachment_id 明确指定。")
+
+    if any(ref_low in n.lower() or n.lower() in ref_low for n in (ctx.expired_tabular_names or [])):
+        raise ValueError(f"附件「{clean_ref}」的原始表格数据已过期释放，请重新上传后再分析（不可根据预览估算）。")
+    avail_hint = (
+        f"当前对话可用的表格附件为：{_format_tabular_candidates(tabular_auth)}。"
+        if tabular_auth
+        else "当前对话中没有可用的表格附件。"
+    )
+    raise ValueError(f"未找到与「{clean_ref}」匹配的表格附件。{avail_hint}")
+
+
+async def _tool_analyze_table(args: AnalyzeTableArgs, ctx: ToolRuntimeContext) -> ToolOutcome:
+    raw_bytes: bytes | None = None
+    filename = ""
+    rel_path: str | None = None
+
+    clean_p = (args.path or "").strip()
+    ref = (args.attachment_id or "").strip()
+    if ref and clean_p:
+        raise ValueError("请只指定工作区路径 path 或附件 attachment_id 中的一项。")
+
+    if clean_p:
+        # A path selects exactly that workspace file, even if its basename is also
+        # an upload. Path validation, size and read errors must never cause fallback.
+        target, rel = ctx.workspace.resolve_path(clean_p)
+        explicit_path = _is_workspace_path(clean_p)
+        if target.is_file():
+            duplicates = [
+                a for a in (ctx.authorized_attachments or [])
+                if _is_tabular_att(a) and a.doc.filename.lower() == clean_p.lower()
+            ]
+            if not explicit_path and duplicates:
+                raise ValueError(
+                    f"工作区和附件中都有「{clean_p}」。请用 ./{clean_p} 指定工作区文件，"
+                    f"或用 attachment_id 指定附件。{_format_tabular_candidates(duplicates)}"
+                )
+            if target.stat().st_size > MAX_DOCUMENT_BYTES:
+                raise ValueError(f"表格文件过大（>{MAX_DOCUMENT_BYTES // (1024 * 1024)} MB）。")
+            raw_bytes = target.read_bytes()
+            filename = target.name
+            rel_path = rel
+        elif explicit_path or target.exists():
+            raise ValueError(f"工作区中未找到指定的表格文件「{clean_p}」。请核对路径，不能用同名附件代替。")
+        else:
+            ref = clean_p
+
+    if raw_bytes is None:
+        att = _resolve_authorized_tabular_attachment(ref or None, ctx)
+        if att is None:
+            raise ValueError("请提供有效的工作区表格路径 path 或已上传的表格 attachment_id。")
+        if not att.raw_bytes:
+            raise ValueError(f"附件「{att.doc.filename}」未缓存原始表格字节，请重新上传。")
+        raw_bytes = att.raw_bytes
+        filename = att.doc.filename
+
+    spec = TableAnalysisSpec(
+        operation=args.operation,
+        sheet_name=args.sheet_name,
+        group_by=args.group_by,
+        metric_columns=args.metric_columns,
+        aggregations=args.aggregations,
+        filters=args.filters,
+        sort_by=args.sort_by,
+        sort_order=args.sort_order,
+        dedup_columns=args.dedup_columns,
+        base_column=args.base_column,
+        compare_column=args.compare_column,
+        label_column=args.label_column,
+        limit=args.limit,
+    )
+    res = await asyncio.to_thread(analyze_table_bytes, raw_bytes, filename, spec)
+    res.pop("_full_sheet", None)
+    return ToolOutcome(output=json.dumps(res, ensure_ascii=False, default=str), rel_path=rel_path)
+
+
+async def _tool_search_conversation_history(args: SearchHistoryArgs, ctx: ToolRuntimeContext) -> ToolOutcome:
+    if ctx.search_history is None:
+        raise ValueError("当前上下文暂不支持历史原文回查。")
+    if args.mode == "search" and not args.query.strip():
+        raise ValueError("按关键词检索（mode='search'）时必须提供 query；如需查看最早消息请使用 mode='range'。")
+    if args.mode == "around" and not (args.message_id or "").strip():
+        raise ValueError("mode='around' 时必须提供 message_id。")
+    result = await asyncio.to_thread(
+        ctx.search_history,
+        query=args.query.strip(),
+        mode=args.mode,
+        start_turn=args.start_turn,
+        end_turn=args.end_turn,
+        message_id=args.message_id,
+        limit=args.limit,
+    )
+    return ToolOutcome(output=json.dumps(result, ensure_ascii=False, default=str))
 
 
 async def _tool_get_current_time(_: EmptyArgs, __: ToolRuntimeContext) -> ToolOutcome:
@@ -892,9 +1352,9 @@ def create_default_registry(workspace_dir: Path, drafts_dir: Path | None = None)
         ToolDefinition(
             name="read_file",
             label="读取工作区文档",
-            description="按行号读取工作区文本文件（仅相对路径）。",
+            description="按行号读取工作区文档，支持文本、Word(.docx)、Excel(.xlsx)、PPT(.pptx) 与 PDF（仅相对路径）。",
             risk_level="read_only",
-            timeout_s=8.0,
+            timeout_s=12.0,
             args_model=ReadFileArgs,
             handler=_tool_read_file,
         )
@@ -903,9 +1363,9 @@ def create_default_registry(workspace_dir: Path, drafts_dir: Path | None = None)
         ToolDefinition(
             name="search_files",
             label="搜索工作区内容",
-            description="在工作区文本文件中按关键词搜索匹配行。",
+            description="在工作区文本及 Word/Excel/PPT/PDF 文档中按关键词搜索匹配行。",
             risk_level="read_only",
-            timeout_s=10.0,
+            timeout_s=15.0,
             args_model=SearchFilesArgs,
             handler=_tool_search_files,
         )
@@ -928,12 +1388,24 @@ def create_default_registry(workspace_dir: Path, drafts_dir: Path | None = None)
         ToolDefinition(
             name="write_file",
             label="新建或覆写文档（需确认）",
-            description="在工作区内新建或写入文档（支持撤销）。",
+            description="在工作区内新建或写入纯文本文档（支持撤销；若需生成 Word/Excel/PDF 请用 create_office_document）。",
             risk_level="write_workspace",
             timeout_s=10.0,
             args_model=WriteFileArgs,
             handler=_tool_write_file,
             preview_fn=_preview_write_file,
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="create_office_document",
+            label="生成办公文档（需确认）",
+            description="在工作区内生成可打开的 Word(.docx)、Excel(.xlsx)、PDF(.pdf)、CSV(.csv)、Markdown 或文本文件（支持中文排版、多工作表、审批与一键撤销）。",
+            risk_level="write_workspace",
+            timeout_s=20.0,
+            args_model=CreateOfficeDocArgs,
+            handler=_tool_create_office_document,
+            preview_fn=_preview_create_office_document,
         )
     )
     registry.register(
@@ -981,6 +1453,28 @@ def create_default_registry(workspace_dir: Path, drafts_dir: Path | None = None)
             timeout_s=5.0,
             args_model=CalculateArgs,
             handler=_tool_safe_calculate,
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="analyze_table",
+            label="表格数据分析（全量精确计算）",
+            description="对完整 Excel(.xlsx) 或 CSV/TSV（支持工作区路径 path 或本轮已上传附件 attachment_id）进行精确本地计算（求和、均值、最值、分类汇总、占比、筛选、排序、去重、空值统计、变化率、多工作表），不受预览行数限制。",
+            risk_level="read_only",
+            timeout_s=25.0,
+            args_model=AnalyzeTableArgs,
+            handler=_tool_analyze_table,
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="search_conversation_history",
+            label="回查本会话历史原文与附件",
+            description="按需从当前会话的原始历史消息（含已被无损压缩的早期原话）及已持久化的附件文字中精确检索具体数字、预算、地点、原话或后续更正决定。仅限当前会话，绝不跨会话或编造内容。",
+            risk_level="read_only",
+            timeout_s=10.0,
+            args_model=SearchHistoryArgs,
+            handler=_tool_search_conversation_history,
         )
     )
     registry.register(

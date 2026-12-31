@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0" || exit /b 1
 if not exist ".venv\Scripts\python.exe" goto setup
-".venv\Scripts\python.exe" -c "import fastapi, httpx, pydantic, uvicorn" >nul 2>&1
+".venv\Scripts\python.exe" -c "import fastapi, httpx, pydantic, uvicorn, pypdf, docx, openpyxl, fpdf, pypdfium2" >nul 2>&1
 if errorlevel 1 goto setup
 goto start
 
@@ -31,12 +31,30 @@ if errorlevel 1 goto failed
 set "CE_DATA_DIR=%~dp0data"
 set "CE_WORKSPACE_DIR=%~dp0data\workspace"
 set "CE_SAFE_MODE=0"
+set "CE_MANAGED_RESTART=1"
 echo Ecphory - normal mode. Open the URL printed by Uvicorn once it is running.
 if not exist "data\assistant.db" echo First run: creating your own local database in data\...
 echo Keep this window open. Press Ctrl+C to stop.
+
+:run_loop
 ".venv\Scripts\python.exe" -m uvicorn apps.assistant.api:app --host 127.0.0.1 --port 8765
-if errorlevel 1 goto failed
+set "EXIT_CODE=%ERRORLEVEL%"
+if "%EXIT_CODE%"=="42" goto after_update
+if not "%EXIT_CODE%"=="0" goto failed
 exit /b 0
+
+:after_update
+echo.
+echo Ecphory updated. Restarting server with your saved chats and memories...
+if exist "启动助手.cmd.new" (
+  move /y "启动助手.cmd.new" "启动助手.cmd" >nul & call "%~f0" & exit /b
+)
+".venv\Scripts\python.exe" -c "import fastapi, httpx, pydantic, uvicorn, pypdf, docx, openpyxl, fpdf, pypdfium2" >nul 2>&1
+if errorlevel 1 (
+  ".venv\Scripts\python.exe" -m pip --disable-pip-version-check install -r requirements.txt
+  if errorlevel 1 goto failed
+)
+goto run_loop
 
 :missing_python
 echo Install Python 3.12 with the Python launcher, then run this file again.

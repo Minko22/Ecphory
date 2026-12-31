@@ -379,17 +379,34 @@ class HarnessCoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(del_blocked.status, "needs_approval")
             self.assertTrue((self.workspace_dir / "示例-本周会议记录.md").exists())
 
-            # Session compaction folds older messages and preserves newest 4.
+            # Lossless session compaction creates a traceable summary while keeping 100% of original messages intact.
             sess = storage.create_session("长会话压缩", trust_zone="mock")
+            orig_msgs = []
             for idx in range(5):
-                storage.add_message(sess.id, "user", f"问题 {idx}")
-                storage.add_message(sess.id, "assistant", f"回答 {idx}")
-            res = harness.compact_session(sess.id, keep_tail=4)
+                orig_msgs.append(
+                    storage.add_message(
+                        sess.id,
+                        "user",
+                        f"问题 {idx}：需要保留原始记录并记录活动预算 {5000 + idx * 100} 元。" + ("这是一段用于测试无损上下文压缩的较长背景说明与活动细节描述。" * 4),
+                    )
+                )
+                orig_msgs.append(
+                    storage.add_message(
+                        sess.id,
+                        "assistant",
+                        f"回答 {idx}：已收到并整理相关活动安排。" + ("详细回复说明与执行建议内容用于模拟真实长对话轮次。" * 4),
+                    )
+                )
+            res = await harness.compact_session(sess.id, keep_tail=4)
             self.assertEqual(res["compacted"], 6)
             after_msgs = storage.list_messages(sess.id)
-            self.assertEqual(len(after_msgs), 5)
-            self.assertIn("历史对话压缩摘要", after_msgs[0].content)
-            self.assertEqual(after_msgs[-1].content, "回答 4")
+            self.assertEqual(len(after_msgs), 10)
+            self.assertEqual([m.id for m in after_msgs], [m.id for m in orig_msgs])
+            self.assertEqual([m.content for m in after_msgs], [m.content for m in orig_msgs])
+            comps = storage.list_compactions(sess.id, only_active=True)
+            self.assertEqual(len(comps), 1)
+            self.assertEqual(comps[0].covered_count, 6)
+            self.assertEqual(comps[0].covered_message_ids, [m.id for m in orig_msgs[:6]])
         finally:
             await client.aclose()
 
@@ -837,7 +854,7 @@ class HarnessCoreTest(unittest.IsolatedAsyncioTestCase):
             # Opposing preference conflict updates existing memory (v1 -> v2) and preserves previous_content for revert!
             self.assertFalse(texts_conflict("用户是摄影小白", "用户希望用通俗的大白话沟通，避免专业术语"))
             self.assertTrue(texts_conflict("以后回答请尽量详细展开", "以后回答请尽量简洁，不要太详细"))
-            pref_v1 = storage.create_memory("以后回答请尽量详细展开", category="preference", scope="global")
+            pref_v1 = storage.create_memory("以后回答请尽量详细展开", category="preference", scope="global", origin="auto")
             conflict_res = await harness.extract_memories_for_turn(
                 session_id=None,
                 user_message="以后回答请尽量简洁一点",
@@ -880,7 +897,7 @@ class HarnessCoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(accepted["op"], "add")
             self.assertEqual(reopened.list_memory_candidates(status="pending"), [])
 
-            # Semantic recall hits related scoped project memory & core profile while excluding unrelated food fact!
+            # Selective recall hits related project memory while excluding unrelated profile/food memories!
             storage.create_memory("我平时非常喜欢吃麻辣烫", category="fact", scope="饮食")
             plan = build_context(
                 system_instruction="",
@@ -891,10 +908,20 @@ class HarnessCoreTest(unittest.IsolatedAsyncioTestCase):
             )
             cited_cats = {m["category"] for m in plan.cited_memories}
             cited_contents = " ".join(m["content"] for m in plan.cited_memories)
-            self.assertIn("profile", cited_cats)
             self.assertIn("project", cited_cats)
             self.assertNotIn("麻辣烫", cited_contents)
-            self.assertEqual(plan.excluded_memory_count, 1)
+            self.assertNotIn("园艺", cited_contents)
+            self.assertGreaterEqual(plan.excluded_memory_count, 2)
+
+            # Gardening query recalls the gardening profile selectively.
+            garden_plan = build_context(
+                system_instruction="",
+                history_messages=[],
+                user_text="请给我按季节整理一份园艺养护计划",
+                memories=storage.list_memories(only_enabled=True),
+                model_id=MOCK_MODEL_ID,
+            )
+            self.assertIn("园艺", " ".join(m["content"] for m in garden_plan.cited_memories))
 
             # Running a normal turn records use_count on cited memories.
             ev_list = [
@@ -910,7 +937,7 @@ class HarnessCoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(refreshed_mem.use_count, 1)
             self.assertIsNotNone(refreshed_mem.last_used_at)
 
-            # Explicit forget request deletes the matching memory cleanly.
+            # Spoken deletion is a suggestion until explicitly accepted.
             forget_res = await harness.extract_memories_for_turn(
                 session_id=None,
                 user_message="请忘掉关于我喜欢吃麻辣烫的记忆",
@@ -918,8 +945,10 @@ class HarnessCoreTest(unittest.IsolatedAsyncioTestCase):
                 model=MOCK_MODEL_ID,
                 mode="auto",
             )
-            self.assertEqual(len(forget_res["applied"]), 1)
-            self.assertEqual(forget_res["applied"][0]["op"], "forget")
+            self.assertEqual(forget_res["applied"], [])
+            self.assertEqual(forget_res["candidates"][0]["op"], "forget")
+            self.assertTrue(any("麻辣烫" in m.content for m in storage.list_memories()))
+            harness.accept_memory_candidate(forget_res["candidates"][0]["id"])
             self.assertFalse(any("麻辣烫" in m.content for m in storage.list_memories()))
         finally:
             await client.aclose()

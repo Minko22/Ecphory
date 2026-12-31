@@ -1,31 +1,58 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from christmas_eve.context import build_context, trim_working_messages
-from christmas_eve.memory import AutoMemoryMode, MemoryManager
+from christmas_eve.compaction import (
+    DEFAULT_COMPACTION_CONFIG,
+    CompactionManager,
+    CompactionPolicyConfig,
+    CompactionTriggerMode,
+    looks_like_explicit_history_request,
+    search_session_history_messages,
+)
+from christmas_eve.context import (
+    build_context,
+    estimate_tool_schemas_tokens,
+    sanitize_prompt_snapshot,
+    trim_working_messages,
+)
+from christmas_eve.documents import AttachmentStore, StoredAttachment, parse_bytes, parse_file_path
+from christmas_eve.memory import (
+    AutoMemoryMode,
+    MemoryManager,
+    analyze_memory_organization,
+    evaluate_extraction_skip,
+)
+from christmas_eve.memory_config import DEFAULT_MEMORY_CONFIG, MemoryPolicyConfig
 from christmas_eve.ollama import MOCK_MODEL_ID, MockModel, Ollama
 from christmas_eve.runtime import ModelInfo
 from christmas_eve.storage import (
+    CompactionStaleError,
     MemoryCategory,
     MemoryRecord,
     MessageRecord,
+    NotebookRecord,
+    NotebookSourceRecord,
     RunAuditRecord,
     SessionRecord,
     Storage,
+    automatic_session_title,
     utc_now_iso,
 )
 from christmas_eve.tools import (
+    BINARY_SNAPSHOT_PREFIX,
     ApprovalMode,
     ToolDefinition,
     ToolEvent,
@@ -42,18 +69,23 @@ DEFAULT_ENABLED_TOOLS = [
     "search_files",
     "apply_patch",
     "write_file",
+    "create_office_document",
     "delete_file",
     "get_current_time",
     "analyze_text_structure",
     "safe_calculate",
+    "analyze_table",
+    "search_conversation_history",
 ]
 
 
 class HarnessRequest(BaseModel):
     session_id: str | None = None
+    notebook_id: str | None = None
     ephemeral: bool = False
     model: str = Field(min_length=1, max_length=200)
-    message: str = Field(min_length=1, max_length=16000)
+    message: str = Field(default="", max_length=16000)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=10)
     num_ctx: int = Field(default=8192, ge=2048, le=65536)
     reserve_output_tokens: int = Field(default=1024, ge=256, le=8192)
     think: bool = False
@@ -67,6 +99,12 @@ class HarnessRequest(BaseModel):
     max_tool_calls: int = Field(default=8, ge=0, le=12)
     timeout_s: float = Field(default=180.0, ge=5.0, le=600.0)
     approval_timeout_s: float = Field(default=300.0, ge=5.0, le=900.0)
+
+    @model_validator(mode="after")
+    def check_message_or_attachments(self):
+        if not self.message.strip() and not self.attachment_ids:
+            raise ValueError("消息内容和附件不能同时为空")
+        return self
 
 
 class FileConflictError(Exception):
@@ -216,6 +254,8 @@ class AgentHarness:
         default_workspace: Path | None = None,
         system_prompt: str = "",
         safe_mode: bool = False,
+        memory_config: MemoryPolicyConfig | None = None,
+        compaction_config: CompactionPolicyConfig | None = None,
     ) -> None:
         self.storage = storage
         self.ollama = ollama
@@ -225,11 +265,310 @@ class AgentHarness:
         self.default_workspace.mkdir(parents=True, exist_ok=True)
         self.system_prompt = system_prompt
         self.safe_mode = bool(safe_mode)
+        self.memory_config = memory_config or DEFAULT_MEMORY_CONFIG
+        self.compaction_config = compaction_config or DEFAULT_COMPACTION_CONFIG
         self.ephemeral = EphemeralStore()
-        self.memory_manager = MemoryManager(storage=storage, ollama=ollama, mock_model=mock_model)
+        self.attachments = AttachmentStore()
+        self.memory_manager = MemoryManager(
+            storage=storage,
+            ollama=ollama,
+            mock_model=mock_model,
+            config=self.memory_config,
+        )
+        self.compaction_manager = CompactionManager(
+            storage=storage,
+            ollama=ollama,
+            mock_model=mock_model,
+            config=self.compaction_config,
+        )
         self._lock = asyncio.Lock()
         self._active_runs: dict[str, asyncio.Event] = {}
         self._pending_approvals: dict[str, PendingApproval] = {}
+        self._extract_cancel_event: asyncio.Event | None = None
+        self._running_extraction: asyncio.Task | None = None
+        self._deferred_extractions: deque[dict[str, Any]] = deque(
+            maxlen=self.memory_config.extraction_max_deferred_queue
+        )
+        self._deferred_keys: set[str] = set()
+        self._compaction_cancel_event: asyncio.Event | None = None
+        self._running_compaction: asyncio.Task | None = None
+        self._deferred_compactions: dict[str, dict[str, Any]] = {}
+        self._last_auto_compact_at: dict[str, float] = {}
+        self._compaction_statuses: dict[str, dict[str, Any]] = {}
+        self._idle_resume_task: asyncio.Task | None = None
+        self._extraction_statuses: dict[str, dict[str, Any]] = {}
+
+    def parse_and_store_upload(self, filename: str, data: bytes) -> StoredAttachment:
+        doc = parse_bytes(data, filename)
+        keep_raw = doc.ext in (".xlsx", ".csv", ".tsv", ".pdf") or doc.kind == "image"
+        return self.attachments.add(doc, source="upload", raw_bytes=data if keep_raw else None)
+
+    def attach_workspace_file(self, rel_path: str, workspace_dir: str | None = None) -> StoredAttachment:
+        ws = self.resolve_workspace(workspace_dir)
+        target, rel = ws.resolve_path(rel_path)
+        if not target.is_file():
+            raise LookupError(f"工作区文件不存在：{rel}")
+        doc = parse_file_path(target)
+        keep_raw = doc.ext in (".xlsx", ".csv", ".tsv", ".pdf") or doc.kind == "image"
+        raw = target.read_bytes() if keep_raw and target.stat().st_size <= 20 * 1024 * 1024 else None
+        return self.attachments.add(doc, source="workspace", workspace_rel_path=rel, raw_bytes=raw)
+
+    def store_ocr_text_as_attachment(self, filename: str, text: str, *, summary: str = "", meta: dict[str, Any] | None = None) -> StoredAttachment:
+        from christmas_eve.documents import ParsedDocument
+
+        clean_name = Path(filename).stem + "-OCR识别.txt"
+        doc = ParsedDocument(
+            filename=clean_name,
+            ext=".txt",
+            kind="text",
+            mime_type="text/plain",
+            size_bytes=len(text.encode("utf-8")),
+            text=text,
+            truncated=False,
+            summary=summary or f"本地 OCR 识别文字 · {len(text)} 字",
+            warnings=["本内容来自本地 OCR 文字识别，不等同于完整的图片视觉理解能力。"],
+            meta=meta or {"ocr": True},
+        )
+        return self.attachments.add(doc, source="upload")
+
+    def get_attachment(self, attachment_id: str) -> StoredAttachment | None:
+        return self.attachments.get(attachment_id)
+
+    def delete_attachment(self, attachment_id: str) -> bool:
+        return self.attachments.delete(attachment_id)
+
+    def add_notebook_file_source(self, notebook_id: str, filename: str, data: bytes) -> NotebookSourceRecord:
+        nb = self.storage.get_notebook(notebook_id)
+        if not nb:
+            raise LookupError("找不到指定的笔记本")
+        parsed = parse_bytes(data, filename)
+        if parsed.kind == "image":
+            raise ValueError(
+                "笔记本资料库用于长期沉淀文档与文字来源（Word/Excel/PPT/PDF/CSV/文本）；图片请直接在对话框中拖入或粘贴，配合视觉模型识别。"
+            )
+        if not parsed.text.strip():
+            raise ValueError(f"未能从「{parsed.filename}」中提取到有效文本内容。")
+        return self.storage.add_notebook_source(
+            notebook_id,
+            title=parsed.filename,
+            content=parsed.text,
+            kind="document" if parsed.kind == "document" else "text",
+            ext=parsed.ext,
+            summary=parsed.summary,
+            warnings=parsed.warnings,
+            meta=parsed.meta,
+        )
+
+    def add_notebook_workspace_source(
+        self,
+        notebook_id: str,
+        rel_path: str,
+        workspace_dir: str | None = None,
+    ) -> NotebookSourceRecord:
+        nb = self.storage.get_notebook(notebook_id)
+        if not nb:
+            raise LookupError("找不到指定的笔记本")
+        ws = self.resolve_workspace(workspace_dir)
+        target, rel = ws.resolve_path(rel_path)
+        if not target.is_file():
+            raise LookupError(f"工作区文件不存在：{rel}")
+        parsed = parse_file_path(target)
+        if parsed.kind == "image":
+            raise ValueError("图片暂不支持作为文本资料存入笔记本，请在预览中点「附带到对话」配合视觉模型查看。")
+        if not parsed.text.strip():
+            raise ValueError(f"未能从「{rel}」中提取到有效文本内容。")
+        meta = dict(parsed.meta)
+        meta["workspace_rel_path"] = rel
+        return self.storage.add_notebook_source(
+            notebook_id,
+            title=rel,
+            content=parsed.text,
+            kind="document" if parsed.kind == "document" else "text",
+            ext=parsed.ext,
+            summary=parsed.summary,
+            warnings=parsed.warnings,
+            meta=meta,
+        )
+
+    def promote_note_to_source(self, notebook_id: str, note_id: str) -> NotebookSourceRecord:
+        nb = self.storage.get_notebook(notebook_id)
+        if not nb:
+            raise LookupError("找不到指定的笔记本")
+        note = self.storage.get_notebook_note(note_id)
+        if not note or note.notebook_id != notebook_id:
+            raise LookupError("找不到该笔记卡片")
+        return self.storage.add_notebook_source(
+            notebook_id,
+            title=f"笔记 · {note.title}",
+            content=note.content,
+            kind="note",
+            ext=".md",
+            summary=f"来自笔记本笔记 · {len(note.content)} 字",
+            meta={"promoted_from_note_id": note.id},
+        )
+
+    def get_memory_stats(self) -> dict[str, Any]:
+        return self.storage.get_memory_stats(self.memory_config)
+
+    def set_memory_capacity(self, new_limit: int) -> dict[str, Any]:
+        self.storage.set_memory_capacity(new_limit, config=self.memory_config)
+        return self.get_memory_stats()
+
+    def organize_memories(self) -> dict[str, Any]:
+        memories = self.storage.list_memories(only_enabled=False)
+        return {
+            "stats": self.get_memory_stats(),
+            **analyze_memory_organization(memories, config=self.memory_config),
+        }
+
+    def merge_memories(
+        self,
+        keep_id: str,
+        remove_ids: list[str],
+        *,
+        merged_content: str | None = None,
+        confirmed: bool = False,
+        versions: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        if not confirmed or not merged_content or not merged_content.strip():
+            raise ValueError("请先预览合并结果并确认。")
+        if len(remove_ids) != 1 or remove_ids[0] == keep_id:
+            raise ValueError("每次只能确认合并两条不同的记忆。")
+        keep = self.storage.get_memory(keep_id)
+        drop = self.storage.get_memory(remove_ids[0])
+        if not keep or not drop:
+            raise LookupError("记忆已不存在，请刷新。")
+        if not versions or any(versions.get(m.id) != m.updated_at for m in (keep, drop)):
+            raise ValueError("记忆已变化，请重新预览后再合并。")
+        content = merged_content.strip()
+        if len(content) > self.memory_config.max_memory_chars:
+            raise ValueError(f"合并结果不能超过 {self.memory_config.max_memory_chars} 字。")
+        if not self.storage.delete_memory(drop.id, merge=(keep, drop, content)):
+            raise LookupError("记忆已不存在，请刷新。")
+        updated = self.storage.get_memory(keep.id)
+        return {"memory": updated.model_dump(), "removed_count": 1, "stats": self.get_memory_stats()}
+
+    def get_extraction_status(self, message_id: str) -> dict[str, Any] | None:
+        # Cache identifiers only. Deleted, paused or superseded records cannot reappear via polling.
+        cached = self._extraction_statuses.get(message_id)
+        if cached is None:
+            return None
+        result = dict(cached)
+        applied = []
+        for op, mid, version in result.pop("_records"):
+            record = self.storage.get_memory(mid)
+            if record and record.enabled and record.version == version:
+                applied.append({"op": op, "memory": record.model_dump(), "previous_content": record.previous_content})
+        candidates = []
+        for cid in result.pop("_candidates"):
+            c = self.storage.get_memory_candidate(cid)
+            if c and c.status == "pending":
+                target = self.storage.get_memory(c.target_memory_id) if c.target_memory_id else None
+                if not c.target_memory_id or (target and target.enabled):
+                    candidates.append(c.model_dump())
+        result.update(applied=applied, candidates=candidates, capacity_status=self.get_memory_stats())
+        return result
+
+    def _record_extraction_status(self, message_id: str | None, payload: dict[str, Any]) -> None:
+        summary = {
+            "status": payload.get("status") or ("skipped" if payload.get("skipped") else "completed"),
+            "duration_ms": payload.get("duration_ms", 0),
+            "skip_reason": payload.get("skip_reason", ""),
+            "applied_count": len(payload.get("applied") or []),
+            "candidate_count": len(payload.get("candidates") or []),
+            "candidate_memories_sent": payload.get("candidate_memories_sent", 0),
+            "prompt_tokens_estimated": payload.get("prompt_tokens_estimated", 0),
+            "capacity_blocked": bool(payload.get("capacity_blocked")),
+            "capacity_message": payload.get("capacity_message", ""),
+        }
+        if message_id:
+            if len(self._extraction_statuses) >= 120:
+                oldest = next(iter(self._extraction_statuses))
+                self._extraction_statuses.pop(oldest, None)
+            self._extraction_statuses[message_id] = {
+                **summary,
+                "_records": [(item["op"], item["memory"]["id"], item["memory"]["version"])
+                             for item in payload.get("applied", []) if item.get("memory")],
+                "_candidates": [c["id"] for c in payload.get("candidates", [])],
+            }
+            self.storage.update_message_metadata(message_id, {"memory_extraction": summary})
+
+    def _preempt_background_extraction(self) -> None:
+        """Immediately yield GPU & lock from any background task (memory extraction or auto-compaction) to main chat."""
+        if self._extract_cancel_event is not None:
+            self._extract_cancel_event.set()
+        # Also interrupt the wait for the first response headers, before Ollama yields tokens.
+        if self._running_extraction is not None:
+            self._running_extraction.cancel()
+        if self._compaction_cancel_event is not None:
+            self._compaction_cancel_event.set()
+        if self._running_compaction is not None:
+            self._running_compaction.cancel()
+
+    def _enqueue_deferred_extraction(self, task_spec: dict[str, Any]) -> None:
+        dedup_key = task_spec.get("message_id") or f"{task_spec.get('session_id')}:{task_spec.get('user_message', '')[:80]}"
+        if dedup_key in self._deferred_keys:
+            return
+        if len(self._deferred_extractions) >= self._deferred_extractions.maxlen:
+            dropped = self._deferred_extractions.popleft()
+            self._deferred_keys.discard(dropped.get("_dedup_key", ""))
+            self._record_extraction_status(dropped.get("message_id"), {
+                "status": "error", "skip_reason": "后台队列已满，请重新提交要记住的内容。",
+            })
+        task_spec = {**task_spec, "_dedup_key": dedup_key}
+        self._deferred_keys.add(dedup_key)
+        self._deferred_extractions.append(task_spec)
+
+    def _enqueue_deferred_compaction(self, spec: dict[str, Any]) -> None:
+        sid = spec.get("session_id")
+        if not sid or self.is_ephemeral_session(sid):
+            return
+        self._deferred_compactions[sid] = spec
+
+    def _schedule_idle_resume(self) -> None:
+        if (not self._deferred_extractions and not self._deferred_compactions) or self._active_runs:
+            return
+        if self._idle_resume_task is not None and not self._idle_resume_task.done():
+            return
+
+        async def _drain_when_idle() -> None:
+            try:
+                await asyncio.sleep(self.memory_config.extraction_retry_idle_ms / 1000.0)
+                while (self._deferred_extractions or self._deferred_compactions) and not self._active_runs:
+                    if self._lock.locked():
+                        await asyncio.sleep(0.3)
+                        continue
+                    if self._deferred_extractions:
+                        spec = self._deferred_extractions.popleft()
+                        self._deferred_keys.discard(spec.get("_dedup_key", ""))
+                        res = await self.extract_memories_for_turn(
+                            user_message=spec["user_message"],
+                            assistant_reply=spec["assistant_reply"],
+                            model=spec["model"],
+                            num_ctx=spec["num_ctx"],
+                            mode=spec["mode"],
+                            session_id=spec.get("session_id"),
+                            message_id=spec.get("message_id"),
+                            debounce_ms=0,
+                        )
+                        if res.get("status") == "preempted_deferred":
+                            break
+                        continue
+                    if self._deferred_compactions:
+                        sid, cspec = next(iter(self._deferred_compactions.items()))
+                        self._deferred_compactions.pop(sid, None)
+                        cres = await self.run_background_compaction(
+                            session_id=sid,
+                            model=cspec["model"],
+                            num_ctx=cspec["num_ctx"],
+                            debounce_ms=0,
+                        )
+                        if cres.get("status") == "preempted_deferred":
+                            break
+            except asyncio.CancelledError:
+                return
+
+        self._idle_resume_task = asyncio.create_task(_drain_when_idle())
 
     async def extract_memories_for_turn(
         self,
@@ -241,9 +580,107 @@ class AgentHarness:
         mode: AutoMemoryMode = "auto",
         session_id: str | None = None,
         message_id: str | None = None,
+        debounce_ms: int | None = None,
     ) -> dict[str, Any]:
-        if mode == "manual" or self.is_ephemeral_session(session_id):
-            return {"applied": [], "candidates": [], "skipped": True}
+        t0 = time.perf_counter()
+        if mode == "manual":
+            res = {
+                "status": "skipped",
+                "applied": [],
+                "candidates": [],
+                "skipped": True,
+                "skip_reason": "当前为仅手动添加模式",
+                "duration_ms": 0,
+                "candidate_memories_sent": 0,
+                "prompt_tokens_estimated": 0,
+                "capacity_blocked": False,
+                "capacity_message": "",
+                "capacity_status": self.get_memory_stats(),
+            }
+            self._record_extraction_status(message_id, res)
+            return res
+
+        if self.is_ephemeral_session(session_id):
+            res = {
+                "status": "skipped",
+                "applied": [],
+                "candidates": [],
+                "skipped": True,
+                "skip_reason": "临时对话不写入长期记忆",
+                "duration_ms": 0,
+                "candidate_memories_sent": 0,
+                "prompt_tokens_estimated": 0,
+                "capacity_blocked": False,
+                "capacity_message": "",
+                "capacity_status": self.get_memory_stats(),
+            }
+            return res
+
+        should_skip, skip_reason = evaluate_extraction_skip(user_message)
+        if should_skip:
+            res = {
+                "status": "skipped",
+                "applied": [],
+                "candidates": [],
+                "skipped": True,
+                "skip_reason": skip_reason,
+                "duration_ms": int((time.perf_counter() - t0) * 1000),
+                "candidate_memories_sent": 0,
+                "prompt_tokens_estimated": 0,
+                "capacity_blocked": False,
+                "capacity_message": "",
+                "capacity_status": self.get_memory_stats(),
+            }
+            self._record_extraction_status(message_id, res)
+            return res
+
+        task_spec = {
+            "user_message": user_message,
+            "assistant_reply": assistant_reply,
+            "model": model,
+            "num_ctx": num_ctx,
+            "mode": mode,
+            "session_id": session_id,
+            "message_id": message_id,
+        }
+
+        def _defer(reason: str) -> dict[str, Any]:
+            self._enqueue_deferred_extraction(task_spec)
+            self._schedule_idle_resume()
+            deferred_res = {
+                "status": "preempted_deferred",
+                "applied": [],
+                "candidates": [],
+                "skipped": False,
+                "skip_reason": reason,
+                "duration_ms": int((time.perf_counter() - t0) * 1000),
+                "candidate_memories_sent": 0,
+                "prompt_tokens_estimated": 0,
+                "capacity_blocked": False,
+                "capacity_message": "",
+                "capacity_status": self.get_memory_stats(),
+            }
+            self._record_extraction_status(message_id, deferred_res)
+            return deferred_res
+
+        # If a main chat is already running or waiting on GPU, yield immediately and defer to idle time.
+        if self._active_runs or self._lock.locked():
+            return _defer("主对话优先，后台记忆提炼已主动让路，空闲时自动补做")
+
+        cancel_ev = asyncio.Event()
+        self._extract_cancel_event = cancel_ev
+
+        # Lightweight debounce so rapid follow-ups preempt without even touching Ollama.
+        wait_ms = self.memory_config.extraction_debounce_ms if debounce_ms is None else max(0, int(debounce_ms))
+        if wait_ms > 0:
+            try:
+                await asyncio.wait_for(cancel_ev.wait(), timeout=wait_ms / 1000.0)
+                return _defer("检测到你连续追问，后台记忆提炼已让路并将在空闲时补做")
+            except TimeoutError:
+                pass
+
+        if cancel_ev.is_set() or self._active_runs or self._lock.locked():
+            return _defer("主对话优先，后台记忆提炼已主动让路，空闲时自动补做")
 
         session_title = ""
         if session_id:
@@ -254,12 +691,28 @@ class AgentHarness:
         try:
             _, model_info = await self._resolve_model(model)
         except (ConnectionError, LookupError) as exc:
-            return {"applied": [], "candidates": [], "skipped": True, "error": str(exc)}
+            res = {
+                "status": "error",
+                "applied": [],
+                "candidates": [],
+                "skipped": True,
+                "skip_reason": "后台提炼无法连接指定模型，请检查模型状态。",
+                "duration_ms": int((time.perf_counter() - t0) * 1000),
+                "candidate_memories_sent": 0,
+                "prompt_tokens_estimated": 0,
+                "capacity_blocked": False,
+                "capacity_message": "",
+                "capacity_status": self.get_memory_stats(),
+            }
+            self._record_extraction_status(message_id, res)
+            return res
 
         try:
             async with self._lock:
+                if cancel_ev.is_set() or self._active_runs:
+                    return _defer("检测到新对话开始，后台记忆提炼已主动让路，空闲时补做")
                 async with asyncio.timeout(45.0):
-                    return await self.memory_manager.extract_and_apply(
+                    self._running_extraction = asyncio.create_task(self.memory_manager.extract_and_apply(
                         user_message=user_message,
                         assistant_reply=assistant_reply,
                         model_id=model_info.id,
@@ -269,9 +722,35 @@ class AgentHarness:
                         session_title=session_title,
                         message_id=message_id,
                         capabilities=model_info.capabilities,
-                    )
-        except (TimeoutError, Exception) as exc:
-            return {"applied": [], "candidates": [], "skipped": True, "error": str(exc)}
+                        cancel_event=cancel_ev,
+                    ))
+                    try:
+                        res = await self._running_extraction
+                    finally:
+                        self._running_extraction = None
+                    self._record_extraction_status(message_id, res)
+                    return res
+        except asyncio.CancelledError:
+            return _defer("检测到你连续追问，后台记忆提炼已中断让路，空闲时自动补做")
+        except Exception as exc:
+            res = {
+                "status": "error",
+                "applied": [],
+                "candidates": [],
+                "skipped": True,
+                "skip_reason": f"后台记忆提炼未完成（{type(exc).__name__}），请检查模型连接或返回格式。",
+                "duration_ms": int((time.perf_counter() - t0) * 1000),
+                "candidate_memories_sent": 0,
+                "prompt_tokens_estimated": 0,
+                "capacity_blocked": False,
+                "capacity_message": "",
+                "capacity_status": self.get_memory_stats(),
+            }
+            self._record_extraction_status(message_id, res)
+            return res
+        finally:
+            if self._extract_cancel_event is cancel_ev:
+                self._extract_cancel_event = None
 
     def accept_memory_candidate(
         self,
@@ -293,6 +772,10 @@ class AgentHarness:
         final_scope = (scope if scope is not None else cand.scope).strip() or "global"
         note = f"确认自动建议（{cand.reason or '对话提炼'}）"
 
+        if cand.op in ("forget", "update"):
+            target = self.storage.get_memory(cand.target_memory_id) if cand.target_memory_id else None
+            if not target or not target.enabled or target.updated_at > cand.created_at:
+                raise ValueError("目标记忆已变化或暂停，请忽略旧建议后重新操作。")
         if cand.op == "forget" and cand.target_memory_id:
             deleted = self.storage.delete_memory(cand.target_memory_id, purge_disk=True)
             self.storage.resolve_memory_candidate(candidate_id, "accepted")
@@ -304,6 +787,8 @@ class AgentHarness:
             }
 
         if cand.op == "update" and cand.target_memory_id:
+            if len(final_content) > self.memory_config.max_memory_chars:
+                raise ValueError(f"单条记忆长度不能超过 {self.memory_config.max_memory_chars} 字。")
             updated = self.storage.update_memory(
                 cand.target_memory_id,
                 content=final_content,
@@ -311,7 +796,7 @@ class AgentHarness:
                 scope=final_scope,
                 source_note=note,
                 confidence=cand.confidence,
-                origin="auto",
+                origin=target.origin if target.protected else "auto",
             )
             if updated:
                 self.storage.resolve_memory_candidate(candidate_id, "accepted")
@@ -320,6 +805,14 @@ class AgentHarness:
                     "memory": updated.model_dump(),
                     "candidate_id": candidate_id,
                 }
+
+        stats = self.get_memory_stats()
+        if not stats["can_add"]:
+            raise ValueError(
+                f"长期记忆已达容量上限（{stats['used']}/{stats['limit']}），无法继续新增；请先整理记忆或调高容量上限。"
+            )
+        if len(final_content) > self.memory_config.max_memory_chars:
+            raise ValueError(f"单条记忆长度不能超过 {self.memory_config.max_memory_chars} 字。")
 
         created = self.storage.create_memory(
             final_content,
@@ -330,6 +823,8 @@ class AgentHarness:
             source_note=note,
             confidence=cand.confidence,
             origin="auto",
+            protected=False,
+            config=self.memory_config,
         )
         self.storage.resolve_memory_candidate(candidate_id, "accepted")
         return {
@@ -382,18 +877,45 @@ class AgentHarness:
         if change.reverted:
             return {"change_id": change_id, "already_reverted": True, "rel_path": change.rel_path}
 
-        ws = WorkspaceSandbox(Path(change.workspace_dir))
+        # Issue 7: Strictly enforce that Undo only operates inside the active workspace (or app drafts dir).
+        # Even force=True MUST NEVER bypass workspace boundary verification!
+        target_ws_root = Path(change.workspace_dir).resolve()
+        active_ws_root = self.default_workspace.resolve()
+        drafts_root = (self.storage.db_path.parent / "drafts").resolve()
+        if target_ws_root != active_ws_root and target_ws_root != drafts_root:
+            raise PermissionError(
+                f"该条文件改动属于其他工作区（{target_ws_root}），与当前工作区（{active_ws_root}）不一致。"
+                "为防止误改其他文件夹，已拒绝撤销（如需撤销请先切换到对应工作区）。"
+            )
+        if target_ws_root != drafts_root and _is_forbidden_workspace_root(
+            target_ws_root, protected_db=self.storage.db_path
+        ):
+            raise PermissionError("该改动记录指向受保护目录，已拒绝执行撤销。")
+
+        ws = WorkspaceSandbox(target_ws_root)
         target, rel = ws.resolve_path(change.rel_path)
 
         # Conflict check: warn before overwriting edits the user made after the AI touched the file.
+        def _is_bin(val: str | None) -> bool:
+            return isinstance(val, str) and val.startswith(BINARY_SNAPSHOT_PREFIX)
+
+        def _decode_bin(val: str) -> bytes:
+            return base64.b64decode(val[len(BINARY_SNAPSHOT_PREFIX) :])
+
         if not force:
             if change.action in ("create", "edit"):
                 if target.is_file():
-                    current = target.read_text(encoding="utf-8", errors="replace")
-                    if change.after_content is not None and current != change.after_content:
-                        raise FileConflictError(
-                            f"文件「{rel}」在助手修改后又被改动过，直接撤销会覆盖你后面的修改。如确认覆盖请再次确认。"
-                        )
+                    if _is_bin(change.after_content):
+                        if target.read_bytes() != _decode_bin(change.after_content):
+                            raise FileConflictError(
+                                f"办公文件「{rel}」在助手生成后又被修改过，直接撤销会覆盖你后面的修改。如确认覆盖请再次确认。"
+                            )
+                    else:
+                        current = target.read_text(encoding="utf-8", errors="replace")
+                        if change.after_content is not None and current != change.after_content:
+                            raise FileConflictError(
+                                f"文件「{rel}」在助手修改后又被改动过，直接撤销会覆盖你后面的修改。如确认覆盖请再次确认。"
+                            )
             elif change.action == "delete" and target.exists():
                 raise FileConflictError(
                     f"文件「{rel}」已重新存在，恢复旧备份会覆盖当前内容。如确认覆盖请再次确认。"
@@ -401,7 +923,10 @@ class AgentHarness:
 
         if change.existed_before:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(change.before_content or "", encoding="utf-8")
+            if _is_bin(change.before_content):
+                target.write_bytes(_decode_bin(change.before_content))
+            else:
+                target.write_text(change.before_content or "", encoding="utf-8")
             result_action = "restored"
         else:
             if target.exists() and target.is_file():
@@ -414,26 +939,279 @@ class AgentHarness:
             "reverted": True,
             "action": result_action,
             "rel_path": rel,
+            "workspace_dir": str(target_ws_root),
         }
 
-    def compact_session(self, session_id: str, keep_tail: int = 4) -> dict[str, Any]:
+    def reset_runtime_caches_after_restore(self) -> None:
+        """Clear stale in-memory attachments, ephemeral chats, deferred tasks & status caches after backup restore."""
+        self._preempt_background_extraction()
+        if self._idle_resume_task is not None and not self._idle_resume_task.done():
+            self._idle_resume_task.cancel()
+        self._idle_resume_task = None
+        self._deferred_extractions.clear()
+        self._deferred_keys.clear()
+        self._deferred_compactions.clear()
+        self._last_auto_compact_at.clear()
+        self._extraction_statuses.clear()
+        self._compaction_statuses.clear()
+        self.ephemeral = EphemeralStore()
+        self.attachments = AttachmentStore()
+        # Reset default workspace safely back to this installation's local data/workspace (never auto-bind old machine path!)
+        local_ws = (self.storage.db_path.parent / "workspace").resolve()
+        local_ws.mkdir(parents=True, exist_ok=True)
+        self.default_workspace = local_ws
+        self.tools.default_workspace = local_ws
+
+    async def compact_session(
+        self,
+        session_id: str,
+        *,
+        keep_tail: int | None = None,
+        model: str | None = None,
+        num_ctx: int = 8192,
+        trigger_mode: CompactionTriggerMode = "manual",
+    ) -> dict[str, Any]:
+        """Lossless model-driven conversation compaction. Never deletes or modifies original messages."""
         if self.is_ephemeral_session(session_id):
-            raise ValueError("临时对话不支持压缩，清空即可。")
+            raise ValueError("临时对话不写入持久化数据库，也无需压缩，直接清空即可。")
         sess = self.storage.get_session(session_id)
         if not sess:
             raise LookupError("找不到指定会话")
-        msgs = self.storage.list_messages(session_id)
-        if len(msgs) <= keep_tail + 1:
-            return {"compacted": 0, "kept": len(msgs), "message": "对话还很短，暂不需要压缩。"}
-        older = msgs[:-keep_tail]
-        lines = []
-        for m in older:
-            role_cn = "用户" if m.role == "user" else "助手"
-            snippet = m.content.strip().replace("\n", " ")[:120]
-            lines.append(f"- {role_cn}：{snippet}")
-        summary = "\n".join(lines[-20:])
-        res = self.storage.replace_messages_with_compacted(session_id, summary, keep_tail=keep_tail)
-        return {**res, "message": f"已折叠 {res['compacted']} 条早期消息，保留最近 {keep_tail} 条原文。"}
+
+        target_model = model or sess.model or MOCK_MODEL_ID
+        if sess.trust_zone == "mock":
+            target_model = MOCK_MODEL_ID
+        try:
+            _, model_info = await self._resolve_model(target_model)
+        except (ConnectionError, LookupError) as exc:
+            raise RuntimeError(f"无法连接模型进行对话整理（所有原始消息完好无损）：{exc}") from exc
+
+        if model_info.trust_zone != sess.trust_zone:
+            raise PermissionError("所选模型与当前会话的执行位置不一致，已拒绝整理。")
+
+        self._preempt_background_extraction()
+        cancel_ev = asyncio.Event()
+        try:
+            async with self._lock:
+                async with asyncio.timeout(120.0):
+                    res = await self.compaction_manager.compact_messages(
+                        session_id=session_id,
+                        model_id=model_info.id,
+                        num_ctx=num_ctx,
+                        keep_tail=keep_tail,
+                        trigger_mode=trigger_mode,
+                        capabilities=model_info.capabilities,
+                        cancel_event=cancel_ev,
+                    )
+        except CompactionStaleError as exc:
+            res = {
+                "compacted": 0,
+                "aborted_stale": True,
+                "compaction": None,
+                "message": str(exc),
+            }
+        self._compaction_statuses[session_id] = {
+            "mode": trigger_mode,
+            "status": (
+                "aborted_stale"
+                if res.get("aborted_stale")
+                else ("completed" if res.get("compacted", 0) > 0 else "skipped")
+            ),
+            "duration_ms": res.get("duration_ms", 0),
+            "saved_tokens_est": res.get("saved_tokens_est", 0),
+            "message": res.get("message", ""),
+        }
+        return res
+
+    async def run_background_compaction(
+        self,
+        *,
+        session_id: str,
+        model: str,
+        num_ctx: int = 8192,
+        debounce_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Idle background auto-compaction sharing the single-GPU lock and preemption policy with memory extraction."""
+        if self.is_ephemeral_session(session_id):
+            return {"status": "skipped", "reason": "临时对话不执行持久化压缩"}
+        sess = self.storage.get_session(session_id)
+        if not sess:
+            return {"status": "skipped", "reason": "会话不存在"}
+
+        now = time.monotonic()
+        last_at = self._last_auto_compact_at.get(session_id, 0.0)
+        if last_at and (now - last_at) < self.compaction_config.auto_cooldown_seconds:
+            return {"status": "cooldown", "reason": "自动整理冷却中"}
+
+        def _defer(reason: str) -> dict[str, Any]:
+            self._enqueue_deferred_compaction(
+                {"session_id": session_id, "model": model, "num_ctx": num_ctx}
+            )
+            self._schedule_idle_resume()
+            st = {"mode": "auto", "status": "preempted_deferred", "reason": reason}
+            self._compaction_statuses[session_id] = st
+            return st
+
+        if self._active_runs or self._lock.locked():
+            return _defer("主对话优先，后台上下文整理已让路，空闲时继续")
+
+        cancel_ev = asyncio.Event()
+        self._compaction_cancel_event = cancel_ev
+        wait_ms = self.compaction_config.auto_debounce_ms if debounce_ms is None else max(0, int(debounce_ms))
+        if wait_ms > 0:
+            try:
+                await asyncio.wait_for(cancel_ev.wait(), timeout=wait_ms / 1000.0)
+                return _defer("检测到你连续追问，后台上下文整理已让路")
+            except TimeoutError:
+                pass
+
+        if cancel_ev.is_set() or self._active_runs or self._lock.locked():
+            return _defer("主对话优先，后台上下文整理已让路")
+
+        try:
+            _, model_info = await self._resolve_model(model)
+        except (ConnectionError, LookupError):
+            return {"status": "error", "reason": "模型不可用"}
+        if model_info.trust_zone != sess.trust_zone:
+            return {"status": "skipped", "reason": "执行位置不一致"}
+
+        try:
+            async with self._lock:
+                if cancel_ev.is_set() or self._active_runs:
+                    return _defer("检测到新对话开始，后台上下文整理已让路")
+                async with asyncio.timeout(90.0):
+                    self._running_compaction = asyncio.create_task(
+                        self.compaction_manager.compact_messages(
+                            session_id=session_id,
+                            model_id=model_info.id,
+                            num_ctx=num_ctx,
+                            trigger_mode="auto",
+                            capabilities=model_info.capabilities,
+                            cancel_event=cancel_ev,
+                        )
+                    )
+                    try:
+                        res = await self._running_compaction
+                    finally:
+                        self._running_compaction = None
+                self._last_auto_compact_at[session_id] = time.monotonic()
+                st = {
+                    "mode": "auto",
+                    "status": "completed" if res.get("compacted", 0) > 0 else "skipped",
+                    "duration_ms": res.get("duration_ms", 0),
+                    "saved_tokens_est": res.get("saved_tokens_est", 0),
+                    "compacted": res.get("compacted", 0),
+                    "message": res.get("message", ""),
+                }
+                self._compaction_statuses[session_id] = st
+                return st
+        except CompactionStaleError as exc:
+            st = {"mode": "auto", "status": "aborted_stale", "reason": str(exc)}
+            self._compaction_statuses[session_id] = st
+            return st
+        except asyncio.CancelledError:
+            return _defer("主对话追问抢占，后台上下文整理已中止并延后")
+        except Exception as exc:
+            st = {
+                "mode": "auto",
+                "status": "error",
+                "reason": f"后台整理未完成（原始消息完好）：{type(exc).__name__}",
+            }
+            self._compaction_statuses[session_id] = st
+            return st
+        finally:
+            if self._compaction_cancel_event is cancel_ev:
+                self._compaction_cancel_event = None
+
+    def list_session_compactions(self, session_id: str, *, only_active: bool = False) -> list[dict[str, Any]]:
+        if self.is_ephemeral_session(session_id):
+            return []
+        return [c.model_dump() for c in self.storage.list_compactions(session_id, only_active=only_active)]
+
+    async def regenerate_compaction(
+        self,
+        session_id: str,
+        compaction_id: str,
+        *,
+        model: str | None = None,
+        num_ctx: int = 8192,
+    ) -> dict[str, Any]:
+        if self.is_ephemeral_session(session_id):
+            raise ValueError("临时对话不支持压缩摘要操作")
+        sess = self.storage.get_session(session_id)
+        if not sess:
+            raise LookupError("找不到指定会话")
+        target_model = model or sess.model or MOCK_MODEL_ID
+        if sess.trust_zone == "mock":
+            target_model = MOCK_MODEL_ID
+        _, model_info = await self._resolve_model(target_model)
+        self._preempt_background_extraction()
+        async with self._lock:
+            async with asyncio.timeout(120.0):
+                outcome = await self.compaction_manager.regenerate_compaction(
+                    session_id=session_id,
+                    compaction_id=compaction_id,
+                    model_id=model_info.id,
+                    num_ctx=num_ctx,
+                    capabilities=model_info.capabilities,
+                )
+        rec = outcome["compaction"]
+        return {
+            "compaction": rec.model_dump(),
+            "regenerated": bool(outcome.get("regenerated")),
+            "skipped_no_savings": bool(outcome.get("skipped_no_savings")),
+            "message": outcome.get("message") or f"已重新生成摘要（版本 v{rec.version}），原始对话完好保留。",
+        }
+
+    def revert_compaction(self, session_id: str, compaction_id: str) -> dict[str, Any]:
+        existing = self.storage.get_compaction(compaction_id)
+        if not existing or existing.session_id != session_id:
+            raise LookupError("找不到指定的压缩摘要")
+        updated = self.storage.update_compaction_status(compaction_id, "reverted", reason="用户手动撤销压缩")
+        return {
+            "compaction": updated.model_dump() if updated else None,
+            "message": "已撤销该段压缩，后续对话将重新使用对应原始消息（受上下文窗口预算约束）。",
+        }
+
+    def delete_compaction(self, session_id: str, compaction_id: str) -> dict[str, Any]:
+        existing = self.storage.get_compaction(compaction_id)
+        if not existing or existing.session_id != session_id:
+            raise LookupError("找不到指定的压缩摘要")
+        self.storage.delete_compaction(compaction_id)
+        return {
+            "deleted": True,
+            "message": "已删除该条摘要记录，所有原始历史消息均完整保留。",
+        }
+
+    def edit_session_message(self, session_id: str, message_id: str, new_content: str) -> dict[str, Any]:
+        if self.is_ephemeral_session(session_id):
+            raise ValueError("临时对话暂不支持编辑单条历史消息")
+        msg = self.storage.get_message(message_id)
+        if not msg or msg.session_id != session_id:
+            raise LookupError("找不到指定的历史消息")
+        updated = self.storage.update_message_content(message_id, new_content.strip())
+        return {
+            "message": updated.model_dump() if updated else None,
+            "compactions": self.list_session_compactions(session_id),
+        }
+
+    def delete_session_message(self, session_id: str, message_id: str) -> dict[str, Any]:
+        if self.is_ephemeral_session(session_id):
+            deleted = self.ephemeral.delete_message(session_id, message_id)
+            if not deleted:
+                raise LookupError("找不到指定的历史消息")
+            return {"deleted": True, "compactions": []}
+        msg = self.storage.get_message(message_id)
+        if not msg or msg.session_id != session_id:
+            raise LookupError("找不到指定的历史消息")
+        self.storage.delete_message(message_id)
+        return {"deleted": True, "compactions": self.list_session_compactions(session_id)}
+
+    def rewind_session(self, session_id: str, message_id: str, *, inclusive: bool = False) -> dict[str, Any]:
+        if self.is_ephemeral_session(session_id):
+            raise ValueError("临时对话暂不支持回退")
+        res = self.storage.rewind_session_from_message(session_id, message_id, inclusive=inclusive)
+        return {**res, "compactions": self.list_session_compactions(session_id)}
 
     def decide_approval(self, approval_id: str, *, approve: bool, note: str = "") -> bool:
         pending = self._pending_approvals.get(approval_id)
@@ -500,6 +1278,8 @@ class AgentHarness:
         req: HarnessRequest,
         trust_zone: Literal["local", "mock"],
         workspace_dir: str,
+        *,
+        notebook_id: str | None = None,
     ) -> tuple[SessionRecord, bool]:
         if req.ephemeral or self.is_ephemeral_session(req.session_id):
             if req.session_id and (existing := self.ephemeral.get(req.session_id)):
@@ -511,11 +1291,12 @@ class AgentHarness:
                 existing.trust_zone = trust_zone
                 existing.model = req.model
                 existing.workspace_dir = workspace_dir
+                if notebook_id is not None:
+                    existing.notebook_id = notebook_id
                 return existing, True
-            return (
-                self.ephemeral.create(trust_zone=trust_zone, model=req.model, workspace_dir=workspace_dir),
-                True,
-            )
+            created_eph = self.ephemeral.create(trust_zone=trust_zone, model=req.model, workspace_dir=workspace_dir)
+            created_eph.notebook_id = notebook_id
+            return created_eph, True
 
         if req.session_id:
             existing = self.storage.get_session(req.session_id)
@@ -531,15 +1312,16 @@ class AgentHarness:
                 model=req.model,
                 trust_zone=trust_zone,
                 workspace_dir=workspace_dir,
+                notebook_id=notebook_id if notebook_id is not None else existing.notebook_id,
             )
             return updated or existing, False
 
-        title = req.message.strip().replace("\n", " ")[:24] or "新对话"
         created = self.storage.create_session(
-            title=title,
+            title_is_auto=True,
             trust_zone=trust_zone,
             model=req.model,
             workspace_dir=workspace_dir,
+            notebook_id=notebook_id,
         )
         return created, False
 
@@ -552,6 +1334,8 @@ class AgentHarness:
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         cancel_event = asyncio.Event()
         self._active_runs[run_id] = cancel_event
+        # Main chat always has top GPU priority: immediately preempt any running background extraction.
+        self._preempt_background_extraction()
         run_started = time.perf_counter()
 
         disconnect_task: asyncio.Task | None = None
@@ -606,12 +1390,80 @@ class AgentHarness:
                 }
                 return
 
+            # 1.5 Resolve attachments and enforce honest vision capability check.
+            resolved_attachments: list[StoredAttachment] = []
+            for att_id in req.attachment_ids:
+                rec = self.attachments.get(att_id)
+                if rec is None:
+                    yield {
+                        "type": "error",
+                        "code": "ATTACHMENT_NOT_FOUND",
+                        "error": "有附件已过期或不存在，请重新拖入或选择该文件后再发送。",
+                        "preserve_input": True,
+                        "run_id": run_id,
+                    }
+                    return
+                resolved_attachments.append(rec)
+
+            has_images = any(a.doc.kind == "image" for a in resolved_attachments)
+            if has_images and "vision" not in (model_info.capabilities or []):
+                vision_hint = ""
+                if model_info.provider == "ollama":
+                    try:
+                        infos = await self.ollama.model_infos()
+                        v_models = [m.id for m in infos if "vision" in (m.capabilities or [])]
+                        if v_models:
+                            vision_hint = f"可切换本机视觉模型：{', '.join(v_models[:3])}。"
+                    except Exception:
+                        pass
+                yield {
+                    "type": "error",
+                    "code": "MODEL_NO_VISION",
+                    "error": (
+                        f"当前模型「{model_info.id}」不支持图片视觉理解，不会静默丢弃图片或切换其他节点。"
+                        + (f" {vision_hint}" if vision_hint else " 请切换支持视觉的模型，或移除图片后再发送。")
+                    ),
+                    "preserve_input": True,
+                    "run_id": run_id,
+                }
+                return
+
+            effective_user_text = req.message.strip()
+            if not effective_user_text and resolved_attachments:
+                if has_images and all(a.doc.kind == "image" for a in resolved_attachments):
+                    effective_user_text = "请帮我查看并说明附带图片中的主要内容。"
+                else:
+                    effective_user_text = "请帮我解析并总结附带文档的主要内容。"
+
+            # 1.8 Resolve Notebook (if requested or inherited from session).
+            requested_nb_id = req.notebook_id
+            if not requested_nb_id and req.session_id and not self.is_ephemeral_session(req.session_id):
+                existing_sess = self.storage.get_session(req.session_id)
+                if existing_sess and existing_sess.notebook_id:
+                    requested_nb_id = existing_sess.notebook_id
+
+            active_notebook: NotebookRecord | None = None
+            active_nb_sources: list[NotebookSourceRecord] = []
+            if requested_nb_id:
+                active_notebook = self.storage.get_notebook(requested_nb_id)
+                if not active_notebook:
+                    yield {
+                        "type": "error",
+                        "code": "NOTEBOOK_NOT_FOUND",
+                        "error": "找不到关联的笔记本（可能已被删除），请退出笔记本模式或切换其他笔记本。",
+                        "preserve_input": True,
+                        "run_id": run_id,
+                    }
+                    return
+                active_nb_sources = self.storage.list_notebook_sources(active_notebook.id, only_enabled=True)
+
             # 2. Session resolution & trust-zone boundary check.
             try:
                 session, is_ephemeral = self._get_or_create_session(
                     req,
                     model_info.trust_zone,
                     str(workspace.root),
+                    notebook_id=active_notebook.id if active_notebook else None,
                 )
             except (PermissionError, LookupError) as exc:
                 yield {
@@ -623,11 +1475,45 @@ class AgentHarness:
                 }
                 return
 
+            # 3. Load history, active lossless compactions & memories, build budgeted context plan.
+            history = (
+                self.ephemeral.list_messages(session.id)
+                if is_ephemeral
+                else self.storage.list_messages(session.id)
+            )
+            active_compactions = (
+                []
+                if is_ephemeral
+                else self.storage.list_compactions(session.id, only_active=True)
+            )
+            memories = self.storage.list_memories(only_enabled=True)
+            context_attachments = [
+                {
+                    "id": a.id,
+                    "name": a.doc.filename,
+                    "kind": a.doc.kind,
+                    "summary": a.doc.summary,
+                    "text": a.doc.text,
+                    "truncated": a.doc.truncated,
+                    "warnings": a.doc.warnings,
+                    "meta": a.doc.meta,
+                    "image_base64": a.doc.image_base64,
+                }
+                for a in resolved_attachments
+            ]
+            user_att_meta = [a.to_message_metadata() for a in resolved_attachments]
+            # Preview the same title that storage assigns atomically with the first user turn.
+            if not is_ephemeral and session.title_is_auto and not any(m.role == "user" for m in history):
+                session.title = automatic_session_title(effective_user_text, user_att_meta)
+            public_att_meta = [a.to_public_dict() for a in resolved_attachments]
+
             yield {
                 "type": "run_started",
                 "run_id": run_id,
                 "session_id": session.id,
                 "session_title": session.title,
+                "notebook_id": active_notebook.id if active_notebook else None,
+                "notebook_title": active_notebook.title if active_notebook else None,
                 "ephemeral": is_ephemeral,
                 "model": model_info.id,
                 "trust_zone": model_info.trust_zone,
@@ -635,20 +1521,33 @@ class AgentHarness:
                 "workspace_dir": str(workspace.root),
                 "approval_mode": req.approval_mode,
                 "agents_md": agents_name,
+                "attachments": public_att_meta,
             }
 
-            # 3. Load history & memories, build budgeted context plan.
-            history = (
-                self.ephemeral.list_messages(session.id)
-                if is_ephemeral
-                else self.storage.list_messages(session.id)
+            tool_schemas = (
+                self.tools.to_ollama_schemas(req.enabled_tools)
+                if req.max_tool_calls > 0 and req.enabled_tools and ("tools" in (model_info.capabilities or []))
+                else []
             )
-            memories = self.storage.list_memories(only_enabled=True)
+            tool_schema_tokens_est = estimate_tool_schemas_tokens(tool_schemas)
+            # Even tool-capable models sometimes answer without searching. Resolve explicit
+            # requests locally, respecting the user's history tool and per-turn switches.
+            prefetch_history = (
+                "search_conversation_history" in req.enabled_tools
+                and req.max_tool_calls > 0
+                and not resolved_attachments
+                and (not tool_schemas or looks_like_explicit_history_request(effective_user_text))
+            )
+
             plan = build_context(
                 system_instruction=self.system_prompt,
                 history_messages=history,
-                user_text=req.message,
+                user_text=effective_user_text,
                 memories=memories,
+                compactions=active_compactions,
+                attachments=context_attachments,
+                notebook=active_notebook,
+                notebook_sources=active_nb_sources,
                 model_id=model_info.id,
                 execution_location=model_info.execution_location,
                 workspace_dir=str(workspace.root),
@@ -660,41 +1559,69 @@ class AgentHarness:
                 task_scope=req.task_scope,
                 one_time_instruction=req.one_time_instruction,
                 use_memory=req.use_memory,
+                allow_fallback_history_recall=prefetch_history,
+                tool_schema_tokens_est=tool_schema_tokens_est,
+                memory_config=self.memory_config,
+                compaction_config=self.compaction_config,
             )
 
             yield {
                 "type": "context_ready",
                 "cited_memories": plan.cited_memories,
                 "excluded_memory_count": plan.excluded_memory_count,
+                "memory_recalled_count": len(plan.cited_memories),
+                "memory_tokens_estimated": plan.memory_tokens_estimated,
+                "memory_token_budget": plan.memory_token_budget,
+                "memory_context_ratio": plan.memory_context_ratio,
+                "memory_retrieval_ms": plan.memory_retrieval_ms,
+                "memory_tokens_is_estimate": True,
                 "trimmed_messages": plan.trimmed_messages,
                 "estimated_input_tokens": plan.estimated_input_tokens,
                 "num_ctx": plan.num_ctx,
                 "reserve_output_tokens": plan.reserve_output_tokens,
                 "budget_ratio": plan.budget_ratio,
                 "agents_md_loaded": plan.agents_md_loaded,
+                "attached_doc_count": plan.attached_doc_count,
+                "attached_image_count": plan.attached_image_count,
+                "truncated_attachment_count": plan.truncated_attachment_count,
+                "notebook_id": plan.notebook_id,
+                "notebook_title": plan.notebook_title,
+                "notebook_mode": plan.notebook_mode,
+                "cited_sources": plan.cited_sources,
+                "original_history_tokens_est": plan.original_history_tokens_est,
+                "pre_trim_demand_tokens_est": plan.pre_trim_demand_tokens_est,
+                "pre_trim_budget_ratio": plan.pre_trim_budget_ratio,
+                "trimmed_history_tokens_est": plan.trimmed_history_tokens_est,
+                "compacted_summary_tokens_est": plan.compacted_summary_tokens_est,
+                "injected_history_tokens_est": plan.injected_history_tokens_est,
+                "compaction_saved_tokens_est": plan.compaction_saved_tokens_est,
+                "active_compaction_count": plan.active_compaction_count,
+                "compacted_message_count": plan.compacted_message_count,
+                "history_recall_used": plan.history_recall_used,
+                "context_pressure_source": plan.context_pressure_source,
+                "recommended_compaction_action": plan.recommended_compaction_action,
             }
 
             # 4. Save user message (rolled back below if inference fails with empty response).
             session_was_empty = len(history) == 0
+            user_extra_meta = {"attachments": user_att_meta} if user_att_meta else {}
             if is_ephemeral:
                 user_msg = self.ephemeral.add_message(
                     session.id,
                     "user",
-                    req.message.strip(),
+                    effective_user_text,
                     model=model_info.id,
                     execution_location=model_info.execution_location,
+                    metadata=user_extra_meta,
                 )
             else:
-                if session_was_empty and session.title == "新对话":
-                    new_title = req.message.strip().replace("\n", " ")[:24] or "新对话"
-                    self.storage.update_session(session.id, title=new_title)
-                    session.title = new_title
                 user_msg = self.storage.add_message(
                     session.id,
                     "user",
-                    req.message.strip(),
+                    effective_user_text,
                     model=model_info.id,
                     execution_location=model_info.execution_location,
+                    metadata=user_extra_meta,
                 )
 
             # 5. Acquire serial GPU lock with visible queue status.
@@ -720,11 +1647,6 @@ class AgentHarness:
             error_message: str | None = None
 
             working_messages: list[dict[str, Any]] = [dict(m) for m in plan.messages]
-            tool_schemas = (
-                self.tools.to_ollama_schemas(req.enabled_tools)
-                if req.max_tool_calls > 0 and req.enabled_tools
-                else []
-            )
             allowed_tools = set(req.enabled_tools)
             approved_tools = set(req.approved_tools)
             tool_calls_used = 0
@@ -735,11 +1657,61 @@ class AgentHarness:
                 rec = self.storage.add_file_change(**kwargs)
                 return rec.id
 
+            # Issue 9: Build strictly authorized attachment list for this session/turn
+            # (current-turn attachments + live cached attachments previously uploaded in THIS same session).
+            authorized_atts: list[StoredAttachment] = list(resolved_attachments)
+            seen_att_ids = {a.id for a in authorized_atts}
+            expired_tabular: list[str] = []
+            for hist_m in reversed(history):
+                for att_meta in (hist_m.metadata or {}).get("attachments") or []:
+                    if not isinstance(att_meta, dict):
+                        continue
+                    aid = str(att_meta.get("id") or "")
+                    if not aid or aid in seen_att_ids:
+                        continue
+                    cached = self.attachments.get(aid)
+                    if cached is not None:
+                        authorized_atts.append(cached)
+                        seen_att_ids.add(aid)
+                    elif str(att_meta.get("ext") or "").lower() in (".xlsx", ".csv", ".tsv"):
+                        nm = str(att_meta.get("name") or aid)
+                        if nm not in expired_tabular:
+                            expired_tabular.append(nm)
+
+            # Issue 1: Strictly session-scoped original history search callback (ephemeral isolated from SQLite!).
+            def _search_current_session_history(**kw: Any) -> dict[str, Any]:
+                live_msgs = (
+                    self.ephemeral.list_messages(session.id)
+                    if is_ephemeral
+                    else self.storage.list_messages(session.id)
+                )
+                # Exclude the just-saved current user prompt from historical recall results
+                prior_msgs = [m for m in live_msgs if m.id != user_msg.id]
+                comp_ids: set[str] = set()
+                if not is_ephemeral:
+                    for c in self.storage.list_compactions(session.id, only_active=True):
+                        comp_ids.update(c.covered_message_ids)
+                recall_budget = max(350, min(1100, int(plan.num_ctx * 0.14)))
+                return search_session_history_messages(
+                    prior_msgs,
+                    query=str(kw.get("query") or ""),
+                    mode=kw.get("mode") or "search",
+                    start_turn=kw.get("start_turn"),
+                    end_turn=kw.get("end_turn"),
+                    message_id=kw.get("message_id"),
+                    compacted_ids=comp_ids,
+                    limit=int(kw.get("limit") or 5),
+                    token_budget=recall_budget,
+                )
+
             tool_ctx = ToolRuntimeContext(
                 workspace=workspace,
                 session_id=session.id,
                 run_id=run_id,
                 record_change=_record_file_change,
+                authorized_attachments=authorized_atts,
+                expired_tabular_names=expired_tabular,
+                search_history=_search_current_session_history,
             )
 
             async with self._lock:
@@ -755,6 +1727,7 @@ class AgentHarness:
                                 working_messages,
                                 num_ctx=plan.num_ctx,
                                 reserve_output_tokens=plan.reserve_output_tokens,
+                                tool_schema_tokens_est=tool_schema_tokens_est,
                             )
                             mid_run_trimmed += trimmed_now
 
@@ -1011,16 +1984,46 @@ class AgentHarness:
                 "budget_ratio": plan.budget_ratio,
                 "trimmed_messages": plan.trimmed_messages + mid_run_trimmed,
                 "excluded_memory_count": plan.excluded_memory_count,
+                "memory_recalled_count": len(plan.cited_memories),
+                "memory_tokens_estimated": plan.memory_tokens_estimated,
+                "memory_token_budget": plan.memory_token_budget,
+                "memory_context_ratio": plan.memory_context_ratio,
+                "memory_retrieval_ms": plan.memory_retrieval_ms,
+                "memory_tokens_is_estimate": True,
                 "think_enabled": req.think,
                 "execution_location": model_info.execution_location,
                 "workspace_dir": str(workspace.root),
                 "agents_md_loaded": plan.agents_md_loaded,
                 "approval_mode": req.approval_mode,
+                "attached_doc_count": plan.attached_doc_count,
+                "attached_image_count": plan.attached_image_count,
+                "truncated_attachment_count": plan.truncated_attachment_count,
+                "notebook_id": plan.notebook_id,
+                "notebook_title": plan.notebook_title,
+                "notebook_mode": plan.notebook_mode,
+                "cited_source_count": len(plan.cited_sources),
+                "original_history_tokens_est": plan.original_history_tokens_est,
+                "pre_trim_demand_tokens_est": plan.pre_trim_demand_tokens_est,
+                "pre_trim_budget_ratio": plan.pre_trim_budget_ratio,
+                "trimmed_history_tokens_est": plan.trimmed_history_tokens_est,
+                "compacted_summary_tokens_est": plan.compacted_summary_tokens_est,
+                "injected_history_tokens_est": plan.injected_history_tokens_est,
+                "compaction_saved_tokens_est": plan.compaction_saved_tokens_est,
+                "active_compaction_count": plan.active_compaction_count,
+                "compacted_message_count": plan.compacted_message_count,
+                "history_recall_used": plan.history_recall_used,
+                "context_pressure_source": plan.context_pressure_source,
+                "recommended_compaction_action": plan.recommended_compaction_action,
+                "compaction_last_status": self._compaction_statuses.get(session.id),
             }
 
             msg_meta = {
                 "run_id": run_id,
                 "cited_memories": plan.cited_memories,
+                "cited_sources": plan.cited_sources,
+                "notebook_id": plan.notebook_id,
+                "notebook_title": plan.notebook_title,
+                "notebook_mode": plan.notebook_mode,
                 "tool_events": [e.model_dump() for e in tool_events if e.name != "update_plan"],
                 "plan_steps": latest_plan_steps,
                 "metrics": metrics,
@@ -1086,7 +2089,7 @@ class AgentHarness:
                         cited_memory_ids=[m["id"] for m in plan.cited_memories],
                         excluded_memory_count=plan.excluded_memory_count,
                         tool_events=[e.model_dump() for e in tool_events],
-                        prompt_snapshot=plan.messages,
+                        prompt_snapshot=sanitize_prompt_snapshot(plan.messages),
                         ttft_ms=ttft_ms,
                         visible_ttft_ms=visible_ttft_ms,
                         load_ms=load_ms,
@@ -1095,8 +2098,27 @@ class AgentHarness:
                         output_tokens=output_tokens,
                         error_message=error_message,
                         created_at=utc_now_iso(),
-                    )
+                    ),
+                    expected_revision=session.history_revision,
                 )
+
+            if not is_ephemeral and final_status == "completed":
+                # Schedule idle lossless auto-compaction when context pressure comes from history.
+                if (
+                    plan.recommended_compaction_action in ("prepare", "auto_compact", "guard")
+                    and plan.context_pressure_source != "attachments_or_notebook"
+                ):
+                    now_mono = time.monotonic()
+                    last_c = self._last_auto_compact_at.get(session.id, 0.0)
+                    if not last_c or (now_mono - last_c) >= self.compaction_config.auto_cooldown_seconds:
+                        self._enqueue_deferred_compaction(
+                            {
+                                "session_id": session.id,
+                                "model": model_info.id,
+                                "num_ctx": plan.num_ctx,
+                            }
+                        )
+                        metrics["auto_compaction_scheduled"] = True
 
             if final_status in ("error", "timeout"):
                 yield {
@@ -1117,6 +2139,10 @@ class AgentHarness:
                     "user_message_id": user_msg.id,
                     "message_id": saved_msg_id,
                     "ephemeral": is_ephemeral,
+                    "notebook_id": plan.notebook_id,
+                    "notebook_title": plan.notebook_title,
+                    "notebook_mode": plan.notebook_mode,
+                    "cited_sources": plan.cited_sources,
                     "cited_memories": plan.cited_memories,
                     "tool_events": [e.model_dump() for e in tool_events if e.name != "update_plan"],
                     "plan_steps": latest_plan_steps,
@@ -1131,3 +2157,5 @@ class AgentHarness:
                     self._pending_approvals.pop(aid, None)
             if disconnect_task:
                 disconnect_task.cancel()
+            if (self._deferred_extractions or self._deferred_compactions) and not self._active_runs:
+                self._schedule_idle_resume()
