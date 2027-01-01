@@ -52,7 +52,7 @@ class SessionRecord(BaseModel):
     title_is_auto: bool = Field(default=False, exclude=True)
     history_revision: int = Field(default=0, exclude=True)
     mode: Literal["normal", "ephemeral"] = "normal"
-    trust_zone: Literal["local", "mock"] = "local"
+    trust_zone: Literal["local", "mock", "cloud"] = "local"
     model: str | None = None
     workspace_dir: str | None = None
     notebook_id: str | None = None
@@ -196,7 +196,7 @@ class RunAuditRecord(BaseModel):
     status: Literal["completed", "cancelled", "timeout", "error"]
     model: str
     execution_location: str
-    trust_zone: Literal["local", "mock"]
+    trust_zone: Literal["local", "mock", "cloud"]
     num_ctx: int
     think_enabled: bool
     estimated_input_tokens: int
@@ -690,7 +690,7 @@ class Storage:
     def create_session(
         self,
         title: str = "新对话",
-        trust_zone: Literal["local", "mock"] = "local",
+        trust_zone: Literal["local", "mock", "cloud"] = "local",
         model: str | None = None,
         workspace_dir: str | None = None,
         notebook_id: str | None = None,
@@ -737,7 +737,7 @@ class Storage:
         *,
         title: str | None = None,
         model: str | None = None,
-        trust_zone: Literal["local", "mock"] | None = None,
+        trust_zone: Literal["local", "mock", "cloud"] | None = None,
         workspace_dir: str | None = None,
         notebook_id: str | None = None,
         clear_notebook: bool = False,

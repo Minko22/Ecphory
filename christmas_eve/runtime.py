@@ -26,8 +26,8 @@ class Chat(BaseModel):
 class ModelInfo(BaseModel):
     id: str
     label: str
-    provider: Literal["ollama", "mock"]
-    trust_zone: Literal["local", "mock"]
+    provider: Literal["ollama", "mock", "cloud"]
+    trust_zone: Literal["local", "mock", "cloud"]
     execution_location: str
     capabilities: list[str] = Field(default_factory=lambda: ["completion"])
     size_bytes: int | None = None

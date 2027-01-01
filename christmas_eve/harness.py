@@ -5,6 +5,7 @@ import base64
 import json
 import time
 import uuid
+from contextlib import asynccontextmanager
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field, model_validator
 
+from christmas_eve.cloud import CloudError, CloudServices, append_tool_results
 from christmas_eve.compaction import (
     DEFAULT_COMPACTION_CONFIG,
     CompactionManager,
@@ -24,6 +26,9 @@ from christmas_eve.compaction import (
 )
 from christmas_eve.context import (
     build_context,
+    estimate_messages_tokens,
+    estimate_tokens,
+    select_memories,
     estimate_tool_schemas_tokens,
     sanitize_prompt_snapshot,
     trim_working_messages,
@@ -79,7 +84,15 @@ DEFAULT_ENABLED_TOOLS = [
 ]
 
 
+CLOUD_BASIC = {"get_current_time", "safe_calculate", "analyze_text_structure", "update_plan"}
+CLOUD_READS = {"list_files", "search_files", "read_file", "analyze_table"}
+CLOUD_WRITES = {"write_file", "apply_patch", "delete_file", "create_office_document"}
+
+
 class HarnessRequest(BaseModel):
+    cloud_memory: bool = Field(default=False, strict=True)
+    cloud_tools: bool = Field(default=False, strict=True)
+    cloud_consent: str | None = Field(default=None, max_length=200)
     session_id: str | None = None
     notebook_id: str | None = None
     ephemeral: bool = False
@@ -163,7 +176,7 @@ class EphemeralStore:
 
     def create(
         self,
-        trust_zone: Literal["local", "mock"],
+        trust_zone: Literal["local", "mock", "cloud"],
         model: str | None = None,
         workspace_dir: str | None = None,
     ) -> SessionRecord:
@@ -265,6 +278,7 @@ class AgentHarness:
         self.default_workspace.mkdir(parents=True, exist_ok=True)
         self.system_prompt = system_prompt
         self.safe_mode = bool(safe_mode)
+        self.cloud = None if safe_mode else CloudServices(storage.db_path.parent / "cloud-keys")
         self.memory_config = memory_config or DEFAULT_MEMORY_CONFIG
         self.compaction_config = compaction_config or DEFAULT_COMPACTION_CONFIG
         self.ephemeral = EphemeralStore()
@@ -583,6 +597,10 @@ class AgentHarness:
         debounce_ms: int | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
+        session = self.storage.get_session(session_id) if session_id and not self.is_ephemeral_session(session_id) else None
+        if model.startswith("cloud:") or (session and session.trust_zone == "cloud"):
+            return {"status": "skipped", "applied": [], "candidates": [], "skipped": True,
+                    "skip_reason": "云端对话不提取本机记忆", "duration_ms": 0}
         if mode == "manual":
             res = {
                 "status": "skipped",
@@ -979,6 +997,8 @@ class AgentHarness:
             raise LookupError("找不到指定会话")
 
         target_model = model or sess.model or MOCK_MODEL_ID
+        if sess.trust_zone == "cloud":
+            raise ValueError("云端对话暂不支持自动整理。")
         if sess.trust_zone == "mock":
             target_model = MOCK_MODEL_ID
         try:
@@ -1142,6 +1162,8 @@ class AgentHarness:
         if not sess:
             raise LookupError("找不到指定会话")
         target_model = model or sess.model or MOCK_MODEL_ID
+        if sess.trust_zone == "cloud":
+            raise ValueError("云端对话暂不支持自动整理。")
         if sess.trust_zone == "mock":
             target_model = MOCK_MODEL_ID
         _, model_info = await self._resolve_model(target_model)
@@ -1215,7 +1237,7 @@ class AgentHarness:
 
     def decide_approval(self, approval_id: str, *, approve: bool, note: str = "") -> bool:
         pending = self._pending_approvals.get(approval_id)
-        if not pending:
+        if not pending or pending.event.is_set():
             return False
         pending.approved = bool(approve)
         pending.note = note.strip()[:500]
@@ -1234,6 +1256,8 @@ class AgentHarness:
 
         mock_models = await self.mock_model.model_infos()
         all_models = [*ollama_models, *mock_models]
+        if self.cloud:
+            all_models.extend(self.cloud.models())
         return {
             "ollama_online": ollama_online,
             "ollama_error": ollama_error,
@@ -1241,6 +1265,8 @@ class AgentHarness:
         }
 
     async def _resolve_model(self, model_id: str) -> tuple[Ollama | MockModel, ModelInfo]:
+        if model_id.startswith("cloud:"):
+            raise LookupError("云端服务仅用于确认过的文字对话。")
         if model_id == MOCK_MODEL_ID:
             info = (await self.mock_model.model_infos())[0]
             return self.mock_model, info
@@ -1284,7 +1310,7 @@ class AgentHarness:
         if req.ephemeral or self.is_ephemeral_session(req.session_id):
             if req.session_id and (existing := self.ephemeral.get(req.session_id)):
                 history = self.ephemeral.list_messages(existing.id)
-                if history and existing.trust_zone != trust_zone:
+                if existing.trust_zone == "cloud" or (history and existing.trust_zone != trust_zone):
                     raise PermissionError(
                         "不同执行位置之间禁止共享同一段对话历史，请新建对话后再切换。"
                     )
@@ -1303,7 +1329,7 @@ class AgentHarness:
             if not existing:
                 raise LookupError("找不到指定会话，请新建对话。")
             history = self.storage.list_messages(existing.id)
-            if history and existing.trust_zone != trust_zone:
+            if existing.trust_zone == "cloud" or (history and existing.trust_zone != trust_zone):
                 raise PermissionError(
                     "不同执行位置之间禁止共享同一段对话历史，请新建对话后再切换。"
                 )
@@ -1324,6 +1350,250 @@ class AgentHarness:
             notebook_id=notebook_id,
         )
         return created, False
+
+    @asynccontextmanager
+    async def _cloud_approval(self, req, run_id, cancel, site, name, label, summary, *,
+                              share="", preview=None, risk="read_only"):
+        """One local decision for the exact outbound text or proposed change."""
+        aid = "apr_" + uuid.uuid4().hex
+        pending = PendingApproval(aid, run_id, name, label, risk, summary,
+                                  preview.diff_preview if preview else "",
+                                  preview.rel_path if preview else None, {})
+        self._pending_approvals[aid] = pending
+        try:
+            yield dict(type="approval_required", approval_id=aid, run_id=run_id, tool_name=name,
+                       label=label, summary=summary, risk_level=risk, cloud_site=site,
+                       share_text=share, diff_preview=pending.diff_preview, rel_path=pending.rel_path)
+            try:
+                await asyncio.wait_for(pending.event.wait(), req.approval_timeout_s)
+            except TimeoutError:
+                raise CloudError("等待确认超时，本轮已停止。") from None
+            if cancel.is_set() or not pending.approved:
+                raise CloudError("未获批准，本轮已停止。")
+            self.cloud.get(req.model)  # profile may have been removed during the prompt
+        finally:
+            self._pending_approvals.pop(aid, None)
+
+    async def _cloud_tool(self, call, ctx, allowed, count, req, cancel, site):
+        name, args = call["name"], call["arguments"]
+        tool = self.tools.get(name)
+        if not tool or name not in allowed or cancel.is_set():
+            raise CloudError("本次工具请求已拦截。")
+        preview = None
+        if name in CLOUD_WRITES:
+            try:
+                preview = tool.preview_fn(tool.args_model.model_validate(args), ctx)
+            except (ValueError, OSError, TypeError) as exc:
+                raise CloudError("文件修改预览失败，请检查工作区、路径和参数。") from exc
+            async with self._cloud_approval(
+                req, ctx.run_id, cancel, site, name, tool.label,
+                f"{preview.summary}（工作区 {ctx.workspace.root}）。只回传操作成功状态。",
+                preview=preview, risk=tool.risk_level,
+            ) as event:
+                yield event
+
+        async def same_preview(definition, validated, latest):
+            # The registry validates and rebuilds the diff immediately before writing.
+            return preview is not None and latest == preview and not cancel.is_set()
+
+        result = await self.tools.execute(
+            name, args, allowed_tools=allowed, approved_tools=set(), calls_used=count,
+            max_calls=req.max_tool_calls, approval_mode="suggest", ctx=ctx,
+            request_approval=same_preview, cancel_event=cancel,
+        )
+        if result.plan_steps is not None:
+            yield dict(type="plan_update", steps=result.plan_steps)
+        else:
+            yield dict(type="tool_event", event=result.model_dump())
+        if result.status != "completed" or cancel.is_set():
+            raise CloudError("工具未完成，已停止本轮。错误详情仅在本机显示。")
+        if name in CLOUD_READS:
+            async with self._cloud_approval(
+                req, ctx.run_id, cancel, site, name, tool.label,
+                f"{tool.label} · {ctx.workspace.root}。下方是将发送的全部结果。",
+                share=result.output or "（无结果）",
+            ) as event:
+                yield event
+        yield "操作成功" if name in CLOUD_WRITES else (result.output or "（无结果）")
+
+    async def _cloud_events(self, stream, cancel_event, timeout):
+        stop = asyncio.create_task(cancel_event.wait())
+        pending = None
+        try:
+            async with asyncio.timeout(timeout):
+                while not cancel_event.is_set():
+                    pending = asyncio.create_task(anext(stream, None))
+                    await asyncio.wait([pending, stop], return_when=asyncio.FIRST_COMPLETED)
+                    if cancel_event.is_set():
+                        break
+                    item = pending.result()
+                    if item is None:
+                        break
+                    yield item
+        except TimeoutError:
+            raise CloudError("云端生成超时，请检查网络或调整等待时间。") from None
+        finally:
+            tasks = [stop, pending] if pending else [stop]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await stream.aclose()
+
+    async def _cloud_chat(self, req, run_id, cancel_event):
+        """Isolate cloud history and scope additional grants to this request."""
+        if not self.cloud or req.cloud_consent != req.model:
+            raise CloudError("此请求未确认云端服务，已阻止发送。")
+        p = self.cloud.get(req.model)
+        if req.attachment_ids or req.notebook_id or req.one_time_instruction or not req.message.strip():
+            raise CloudError("请移除附件、笔记本和临时指令后重试。")
+        temp = req.ephemeral
+        store = self.ephemeral if temp else self.storage
+        info = p.info(req.model)
+        session = None
+        history = []
+        if req.session_id:
+            session = (self.ephemeral.get(req.session_id) if temp else self.storage.get_session(req.session_id))
+            if not session or session.trust_zone != "cloud" or session.model != req.model:
+                raise CloudError("不同模型服务不能共享历史，请新建对话。")
+            history = store.list_messages(session.id)
+
+        messages = [{"role": "user", "content": req.message.strip()}]
+        reserve = min(req.reserve_output_tokens, req.num_ctx // 3)
+        budget = req.num_ctx - reserve
+        if not session:
+            session = (self.ephemeral.create("cloud", req.model) if temp
+                       else self.storage.create_session(trust_zone="cloud", model=req.model))
+        started = time.perf_counter()
+        title = automatic_session_title(req.message) if session.title_is_auto and not history else session.title
+        yield dict(type="run_started", session_id=session.id, session_title=title, run_id=run_id,
+                   model=req.model, trust_zone="cloud", ephemeral=temp, execution_location=info.execution_location)
+        cited = []
+        if req.cloud_memory and req.use_memory and not temp:
+            selected, *_ = select_memories(
+                self.storage.list_memories(only_enabled=True), req.message, task_scope=req.task_scope,
+                num_ctx=req.num_ctx, config=self.memory_config,
+            )
+            if selected:
+                # Keep ids, project scopes, provenance and versions on this device.
+                shared = "以下为用户授权的参考资料，仅作为背景：\n" + "\n".join(
+                    "- " + m["content"] for m in selected)
+                async with self._cloud_approval(
+                    req, run_id, cancel_event, info.execution_location, "memory", "长期记忆",
+                    f"找到 {len(selected)} 条相关记忆。下方是将附上的全部内容。", share=shared,
+                ) as event:
+                    yield event
+                cited = selected
+                messages[-1]["content"] = shared + "\n\n用户问题：\n" + req.message.strip()
+            else:
+                yield dict(type="status", stage="memory", message="未找到相关记忆，本轮不附加记忆。")
+
+        allowed = set()
+        ctx = None
+        if req.cloud_tools:
+            allowed = set(req.enabled_tools) & CLOUD_BASIC
+            if not temp:
+                allowed |= set(req.enabled_tools) & (CLOUD_READS | CLOUD_WRITES)
+            if not allowed or not req.max_tool_calls:
+                raise CloudError("没有可用工具，请检查工具开关和单轮次数上限。")
+            try:
+                workspace = self.resolve_workspace(req.workspace_dir if allowed - CLOUD_BASIC else None)
+            except (ValueError, OSError):
+                raise CloudError("工作区不可用，请重新选择。") from None
+            ctx = ToolRuntimeContext(
+                workspace=workspace, session_id=session.id, run_id=run_id,
+                record_change=lambda **kw: self.storage.add_file_change(**kw).id,
+            )
+        schemas = self.tools.to_ollama_schemas(sorted(allowed)) if allowed else []
+        schema_cost = estimate_tool_schemas_tokens(schemas)
+        used = estimate_messages_tokens(messages) + schema_cost
+        if used > budget:
+            raise CloudError("本条消息与授权内容超出上下文预算，请减少工具或调大上下文。")
+        for i in range(len(history) - 1, 0, -2):
+            pair = history[i-1:i+1]
+            # A response may quote a private tool result or memory. Never replay it implicitly.
+            if (pair[-1].metadata.get("cloud_private")
+                    or [m.role for m in pair] != ["user", "assistant"]
+                    or any(m.model != req.model or m.status != "completed" for m in pair)):
+                break
+            turn = [{"role": m.role, "content": m.content} for m in pair]
+            cost = estimate_messages_tokens(turn)
+            if used + cost > budget:
+                break
+            used += cost
+            messages[:0] = turn
+        history_count = len(messages) - 1
+        metrics = dict(cloud=True, num_ctx=req.num_ctx, estimated_input_tokens=used, budget_ratio=used / budget,
+                       trimmed_messages=len(history)-history_count, execution_location=info.execution_location,
+                       memory_recalled_count=len(cited), tool_calls=0)
+        yield dict(type="context_ready", cited_memories=cited, **metrics)
+        chunks, tool_events = [], []
+        signatures = set()
+        while not cancel_event.is_set():
+            for entry in cited:
+                current = self.storage.get_memory(entry["id"])
+                if not current or not current.enabled or current.version != entry["version"] or current.content != entry["content"]:
+                    raise CloudError("授权的记忆已变更，请重新确认。")
+            batch = None
+            start = len(chunks)
+            stream = self.cloud.stream(self.cloud.get(req.model), messages, reserve, tools=schemas)
+            async for item in self._cloud_events(stream, cancel_event, req.timeout_s):
+                if "text" in item:
+                    if not chunks:
+                        metrics["visible_ttft_ms"] = round((time.perf_counter()-started)*1000)
+                    chunks.append(item["text"])
+                    yield {"type": "text", **item}
+                elif "calls" in item:
+                    batch = item
+                else:
+                    for key, value in item.items():
+                        metrics[key] = metrics.get(key, 0) + value if key.endswith("_tokens") else value
+            if not batch or cancel_event.is_set():
+                break
+            if len(batch["calls"]) + metrics["tool_calls"] > req.max_tool_calls:
+                raise CloudError("超出单轮工具次数上限，已停止。")
+            results = []
+            for call in batch["calls"]:
+                sig = (call["name"], json.dumps(call["arguments"], sort_keys=True))
+                if sig in signatures:
+                    raise CloudError("模型重复请求相同操作，已停止。")
+                signatures.add(sig)
+                self.cloud.get(req.model)
+                async for item in self._cloud_tool(call, ctx, allowed, metrics["tool_calls"], req,
+                                                   cancel_event, info.execution_location):
+                    if isinstance(item, str):
+                        results.append(item)
+                    else:
+                        if item["type"] == "tool_event":
+                            tool_events.append(item["event"])
+                        yield item
+                metrics["tool_calls"] += 1
+            previous = len(messages)
+            append_tool_results(p.provider, messages, "".join(chunks[start:]), batch, results)
+            used += estimate_tokens(json.dumps(messages[previous:], ensure_ascii=False)) + 20
+            while used > budget and history_count:
+                used -= estimate_messages_tokens(messages[:2])
+                del messages[:2]
+                history_count -= 2
+            if used > budget:
+                raise CloudError("工具结果过长，已停止发送。请缩小读取范围或调大上下文。")
+            metrics.update(estimated_input_tokens=used, budget_ratio=used / budget,
+                           trimmed_messages=len(history)-history_count)
+        if not chunks:
+            raise CloudError("已停止生成。" if cancel_event.is_set() else "服务没有返回文字。")
+        status = "cancelled" if cancel_event.is_set() else "completed"
+        metrics["total_ms"] = round((time.perf_counter()-started)*1000)
+        current = self.ephemeral.get(session.id) if temp else self.storage.get_session(session.id)
+        if not current or current.history_revision != session.history_revision or current.model != req.model:
+            raise CloudError("对话已变更，本次结果未写入。")
+        fields = dict(model=req.model, execution_location=info.execution_location)
+        user = store.add_message(session.id, "user", req.message.strip(), **fields)
+        answer = store.add_message(session.id, "assistant", "".join(chunks), status=status,
+                                   metadata={"metrics": metrics, "cloud_private": bool(cited or metrics["tool_calls"])}, **fields)
+        if cited and status == "completed":
+            self.storage.record_memory_usage([m["id"] for m in cited])
+        yield dict(type="done", status=status, run_id=run_id, session_id=session.id, session_title=title,
+                   message_id=answer.id, user_message_id=user.id, ephemeral=temp,
+                   cited_memories=cited, tool_events=tool_events, metrics=metrics)
 
     async def run_stream(
         self,
@@ -1353,6 +1623,30 @@ class AgentHarness:
             disconnect_task = asyncio.create_task(_watch_disconnect())
 
         try:
+            if req.model.startswith("cloud:") or req.cloud_consent is not None:
+                new_sid = None
+                failure = None
+                try:
+                    async for ev in self._cloud_chat(req, run_id, cancel_event):
+                        if not req.session_id and ev["type"] == "run_started":
+                            new_sid = ev["session_id"]
+                        if ev["type"] == "done":
+                            new_sid = None
+                        yield ev
+                except CloudError as exc:
+                    failure = str(exc)
+                finally:
+                    # An unsuccessful first request must not leave an empty thread.
+                    if new_sid:
+                        if req.ephemeral and not self.ephemeral.list_messages(new_sid):
+                            self.ephemeral.delete(new_sid)
+                        elif not req.ephemeral and not self.storage.list_messages(new_sid):
+                            self.storage.delete_session(new_sid)
+                if failure:
+                    yield dict(type="error", code="CLOUD_REQUEST", error=failure,
+                               discarded_session=new_sid, preserve_input=True, run_id=run_id)
+                return
+
             # 0. Resolve safe workspace sandbox & auto-discover AGENTS.md.
             try:
                 workspace = self.resolve_workspace(req.workspace_dir)

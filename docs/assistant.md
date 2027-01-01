@@ -34,12 +34,16 @@
    - `tools.py`：`WorkspaceSandbox` 强制相对路径并拦截路径越界与系统敏感目录；内置 `update_plan`、`list_files`、`read_file`、`search_files`、`apply_patch`（禁止破坏二进制办公文件）、`write_file`、`create_office_document`（结构化生成 `.docx`/`.xlsx`/`.pdf`/`.csv` 并纳入审批与一键撤销）、`delete_file`、`get_current_time`、`analyze_text_structure`、`safe_calculate`、`analyze_table`（支持工作区路径及本会话受权上传表格附件，优先按唯一 `attachment_id` 定位，同名文件或多目标歧义必报确认错误、显式指定不存在文件名必报错不误选其他附件、仅在纯模糊指代且目标唯一时自动定位，拒绝未授权 ID 猜测并如实报告缓存过期）、`search_conversation_history`（仅限当前会话只读回查原始历史消息与已持久化附件文字，支持多命中与末尾更正优先，隔离临时会话与已删除消息）、`save_draft_note`；支持 `suggest` / `auto_edit` / `full_auto` 三档审批，删除文件始终需要人工确认。
 3. **模型层（`christmas_eve/ollama.py`、`christmas_eve/runtime.py`）**
    - `Ollama`：通过 `/api/tags` + `/api/show`（带缓存）发现本机聊天模型并过滤 `:cloud` / `remote_host`，自动识别底层权重相同的重复标签并提示；支持显式 `options.num_ctx`、`think`、原生 `tools`、中断取消与加载/首字/解码耗时统计。
+   - `cloud.py` 管理独立的云端配置。DeepSeek、OpenAI、Gemini 和自定义服务使用 Chat Completions，Claude 使用 Messages。模型服务接口为 `/api/cloud`、`/api/cloud/models`、`/api/cloud/test` 与 `DELETE /api/cloud/{uid}`。Windows 通过 DPAPI 加密整个配置，其他平台仅在进程内保留。密钥不写入会话、审计或个人备份。
+   - `AgentHarness` 在读取工作区之前独立处理云端请求。每份配置绑定唯一 ID，聊天要求 `cloud_consent` 与所选 ID 一致。默认只用同一配置、同一会话内已完成的近期文字轮次，禁止静默切换。前端按标签页、对话 ID 和模型配置 ID 保存已确认的开关，新对话不继承。每个请求仍须显式传递授权，字段 `cloud_memory` 与 `cloud_tools` 必须为布尔值，缺省均为 false，普通本机开关无法隐式授权。使用过记忆或工具的轮次标为 `cloud_private`，下一轮组装历史时到此为止。
+   - 记忆授权还要求 `use_memory` 开启且属于普通对话。复用 `select_memories` 的范围和预算，在本机预览只含正文的参考块，通过 `approval_required` 和既有审批接口确认后再发送。不会自动提炼云端聊天。记忆发生变化会停止后续发送。
+   - 工具取注册表、云端允许清单与 `enabled_tools` 的交集。流式调用完整结束且校验后才执行。临时对话只用基础工具，普通对话可在工作区读取并逐次确认外发结果。写操作强制预览和逐次审批，不接受本地预批准，差异和错误留在本机。拒绝、取消、超时和超过预算均停止处理，不自动重试。
    - `MockModel`（`mock/offline-harness`）：零显存离线模拟器，仅用于自动化测试与界面流程演示，不冒充真实模型能力。
 4. **社区算力层（预留）**
    - 保持明确隐私边界：未来接入外部节点时，禁止默认携带个人记忆与历史，必须以独立非敏感会话显式确认出站。
 
 ## 后续演进重点（v0.3.0-alpha+）
 
-- **多模型生态适配**：OpenAI-Compatible 接口、LM Studio、llama.cpp 与用户自备云端 API Key 接入。
+- **多模型生态适配**：扩展本机 LM Studio 和 llama.cpp 的适配。
 - **联网与生态协议**：可控联网搜索与网页读取、标准 MCP 客户端与 Skills 扩展系统。
 - **多 Agent 与客户端形态**：多 Agent 协作编排、独立桌面封装与可信社区算力网络（Dragon Core 对接）。

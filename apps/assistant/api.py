@@ -43,6 +43,7 @@ from christmas_eve.documents import (
     is_tabular_file,
     parse_file_path,
 )
+from christmas_eve.cloud import Profile, CloudError
 from christmas_eve.harness import AgentHarness, FileConflictError, HarnessRequest
 from christmas_eve.memory import AutoMemoryMode
 from christmas_eve.notebooks import STUDIO_PRESETS
@@ -305,6 +306,8 @@ async def lifespan(app: FastAPI):
             system_prompt=system_prompt,
             safe_mode=safe_mode,
         )
+        if os.getenv("CE_DISABLE_TOKEN_AUTH") == "1":
+            app.state.harness.cloud = None
         app.state.updater = Updater(
             install_root=_repo_root(),
             db_path=storage.db_path,
@@ -427,6 +430,72 @@ async def update_preferences(body: UpdatePreferencesBody, request: Request):
     _check_auth(request)
     patch = body.model_dump(exclude_none=True)
     return request.app.state.storage.set_ui_preferences(patch)
+
+
+def _cloud(request: Request):
+    _check_auth(request)
+    service = request.app.state.harness.cloud
+    if service is None or os.getenv("CE_DISABLE_TOKEN_AUTH") == "1":
+        raise HTTPException(403, "安全演示模式或未启用本机验证时，不能使用云端服务。")
+    return service
+
+
+async def _profile(request: Request):
+    # Do not echo submitted secrets in FastAPI validation details.
+    try:
+        return Profile.model_validate_json(await request.body())
+    except ValueError:
+        raise HTTPException(400, "请检查密钥、模型名称和 HTTPS 基础地址。不要填写完整聊天路径或查询参数。") from None
+
+
+@app.get("/api/cloud")
+async def list_cloud(request: Request):
+    return _cloud(request).describe()
+
+
+@app.post("/api/cloud/models")
+async def cloud_model_list(request: Request):
+    service = _cloud(request)
+    profile = await _profile(request)
+    try:
+        return {"models": await service.list_models(profile)}
+    except CloudError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post("/api/cloud/test")
+async def test_cloud(request: Request):
+    service = _cloud(request)
+    profile = await _profile(request)
+    try:
+        await service.test(profile)
+    except (CloudError, TimeoutError) as exc:
+        raise HTTPException(400, str(exc) or "测试连接超时。") from None
+    return {"ok": True}
+
+
+@app.post("/api/cloud")
+async def add_cloud(request: Request, save: bool = False):
+    service = _cloud(request)
+    profile = await _profile(request)
+    try:
+        return {"id": service.add(profile, save)}
+    except CloudError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except OSError:
+        raise HTTPException(400, "无法写入密钥文件，请检查权限或仅本次运行使用。") from None
+
+
+@app.delete("/api/cloud/{uid}")
+async def remove_cloud(uid: str, request: Request):
+    service = _cloud(request)
+    try:
+        service.remove(uid)
+    except CloudError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except OSError:
+        raise HTTPException(400, "无法删除密钥文件，请检查权限。") from None
+    return {"ok": True}
 
 
 @app.get("/api/models")

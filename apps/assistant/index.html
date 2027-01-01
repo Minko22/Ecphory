@@ -735,6 +735,27 @@ dialog[open]::backdrop { animation: backdropIn .18s ease both; }
 .mini-table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 8px; }
 .mini-table th, .mini-table td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
 .mini-table th { background: var(--soft); font-weight: 600; }
+.cloud-body { overflow:auto; padding:0 20px 18px; font-size:13px; }
+.cloud-entry,.cloud-actions,.cloud-option { display:flex; align-items:center; gap:9px; }
+.cloud-entry { padding:13px 0; border-bottom:1px solid var(--border); overflow-wrap:anywhere; }
+.cloud-entry > :first-child { flex:1; min-width:0; }
+.cloud-entry .field-label { margin:2px 0 0; }
+#cloudForm { display:grid; gap:11px; padding-top:16px; }
+#cloudForm strong { font-weight:550; font-size:14px; }
+#cloudForm label { min-width:0; }
+#cloudForm .input-box,#cloudForm .select-box { display:block; margin-top:5px; border:1px solid var(--border); }
+#cloudForm input:read-only:not([type=checkbox]),#cloudForm small { color:var(--muted); font-size:12px; line-height:1.5; }
+.cloud-option select { min-width:0; flex:1; }
+.cloud-pair { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.cloud-actions { justify-content:flex-end; }
+.cloud-actions button { padding:7px 14px; }
+#cloudStatus:empty { display:none; }
+.cloud-grants { display:flex; flex-wrap:wrap; align-items:center; gap:5px 15px; margin-top:6px; color:var(--muted); }
+.cloud-grants label { display:flex; align-items:center; gap:5px; cursor:pointer; }
+.cloud-grants label:has(:checked) { color:var(--caution); font-weight:600; }
+.cloud-grants input { margin:0; accent-color:currentColor; }
+.cloud-preview { max-height:240px; overflow:auto; font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; border:1px solid var(--edge); padding:10px; border-radius:10px; }
+#cloudHint { color:var(--caution); font-size:12px; padding:4px 6px 8px; overflow-wrap:anywhere; }
 </style>
 </head>
 <body>
@@ -872,6 +893,15 @@ dialog[open]::backdrop { animation: backdropIn .18s ease both; }
           <input type="file" id="fileUploadInput" class="hidden" multiple accept=".docx,.xlsx,.pptx,.pdf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.csv,.tsv,.txt,.md,.markdown,.json">
           <div id="attachTray" class="attach-tray hidden"></div>
           <div id="visionWarn" class="vision-warn hidden"></div>
+          <div id="cloudHint" class="hidden">
+            <span id="cloudDestination"></span>
+            <div class="cloud-grants">
+              <span>本对话授权</span>
+              <label><input type="checkbox" autocomplete="off" id="cloudMemory">参考长期记忆</label>
+              <label><input type="checkbox" autocomplete="off" id="cloudTools">调用工具</label>
+              <span id="cloudGrantHint"></span>
+            </div>
+          </div>
           <textarea rows="2" id="msgInput" maxlength="16000" aria-label="消息" placeholder="尽管问，拖入文档/图片，@ 引用文件，/ 使用命令"></textarea>
           <div class="composer-foot">
             <button type="button" id="addBtn" class="icon-btn" title="添加文件或更多选项"><svg class="icon i-plus" aria-hidden="true"><use href="#ic-plus"/></svg></button>
@@ -1192,9 +1222,36 @@ dialog[open]::backdrop { animation: backdropIn .18s ease both; }
   </div>
   <div id="searchResults"></div>
 </dialog>
+<dialog id="cloudDialog" aria-labelledby="cloudTitle">
+  <div class="modal-head"><span id="cloudTitle">模型服务</span><button type="button" class="icon-btn" id="cloudClose" aria-label="关闭模型服务">×</button></div>
+  <div class="cloud-body">
+    <div class="cloud-entry"><span>本机 · Ollama</span><span class="field-label" id="cloudLocal"></span></div>
+    <div id="cloudList"></div>
+    <form id="cloudForm" autocomplete="off">
+      <strong>添加云端模型</strong>
+      <label>服务商<select id="cloudProvider" class="select-box"></select></label>
+      <label>API 基础地址<input class="input-box" id="cloudBase" type="url" placeholder="https://example.com/v1" required></label>
+      <label>API Key<input type="password" autocomplete="new-password" spellcheck="false" id="cloudKey" class="input-box" placeholder="粘贴对应服务商的密钥" required maxlength="4096"></label>
+      <div class="cloud-option"><button class="btn-sm" type="button" id="cloudFetch">读取模型列表</button><select class="select-box hidden" id="cloudChoices" aria-label="选择云端模型"></select></div>
+      <div class="cloud-pair">
+        <label>模型名称<input class="input-box" id="cloudModel" maxlength="150" required placeholder="填写服务商提供的模型 ID"></label>
+        <label>显示名称（选填）<input class="input-box" id="cloudName" maxlength="40" placeholder="例如，日常写作"></label>
+      </div>
+      <label class="cloud-option"><input type="checkbox" id="cloudSave">使用当前 Windows 账户加密保存在本机</label>
+      <small>不勾选则只在本次服务运行期间可用。密钥不随个人备份导出。更换服务商或地址后请重新填写密钥。</small>
+      <small>测试会向上方地址发送密钥和一句固定测试文本，可能产生少量费用。请核实地址属于你信任的服务商。</small>
+      <div id="cloudStatus" role="status"></div>
+      <div class="cloud-actions">
+        <button type="button" class="btn-sm" id="cloudTest">测试连接</button>
+        <button type="submit" class="btn-sm btn-primary" id="cloudAdd">添加模型</button>
+      </div>
+    </form>
+  </div>
+</dialog>
 <dialog id="settingsDialog">
   <div class="modal-head">设置<button class="icon-btn" title="关闭设置" id="closeSettings"><svg class="icon i-close" aria-hidden="true"><use href="#ic-close"/></svg></button></div>
   <div class="settings-body">
+    <div><span>模型服务</span><button id="cloudOpen" class="btn-sm" type="button">管理云端模型</button></div>
     <label>外观<select id="themeSelect" class="select-box"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
     <label>发送消息<select id="enterSelect" class="select-box"><option value="enter">Enter 发送</option><option value="ctrl">Ctrl + Enter 发送</option></select></label>
     <label>当前对话场景<select id="taskScopeSelect" class="select-box">
@@ -1502,7 +1559,7 @@ $('#memoryModeSelect').onchange = e => syncMemoryMode(e.target.value);
 $('#settingsMemoryMode').onchange = e => syncMemoryMode(e.target.value);
 $('#themeSelect').onchange = e => { prefs.set('theme', e.target.value); applyTheme(); savePortablePref({ theme: e.target.value }); };
 $('#enterSelect').onchange = e => { prefs.set('send', e.target.value); savePortablePref({ send: e.target.value }); };
-$('#useMemoryCheck').onchange = e => { const v = e.target.checked ? 'on' : 'off'; prefs.set('memory', v); savePortablePref({ memory: v }); };
+$('#useMemoryCheck').onchange = e => { const v = e.target.checked ? 'on' : 'off'; prefs.set('memory', v); savePortablePref({ memory: v }); resetCloudGrants(); revokeUnchecked(); };
 $('#includePrereleaseCheck').onchange = e => { const v = e.target.checked ? 'on' : 'off'; prefs.set('include_prerelease', v); savePortablePref({ include_prerelease: v }); };
 $('#numCtxSelect').onchange = e => prefs.set('num_ctx', e.target.value);
 $('#maxToolCallsSelect').onchange = e => prefs.set('max_calls', e.target.value);
@@ -1840,12 +1897,62 @@ function setInput(value) {
   input.setSelectionRange(value.length, value.length);
 }
 
+// Only confirmed flags are kept, scoped to this tab, conversation and destination.
+const threadGrants = new Map();
+let confirmedToolScope = '';
+function grantKey() {
+  const model = selectedModelInfo();
+  const session = state.activeSession;
+  return session && model?.trust_zone === 'cloud' && session.model === model.id
+    ? 'ce.grants.' + model.id + '/' + session.id : null;
+}
+function readGrants() {
+  const key = grantKey();
+  if (!key) return '';
+  if (threadGrants.has(key)) return threadGrants.get(key);
+  try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
+}
+function saveGrants(memory, tools) {
+  const key = grantKey();
+  if (!key) return;
+  const flags = (memory ? 'm' : '') + (tools ? 't' : '');
+  threadGrants.set(key, flags);
+  try {
+    if (flags) sessionStorage.setItem(key, flags);
+    else sessionStorage.removeItem(key);
+  } catch {}
+}
+function revokeUnchecked() {
+  const flags = readGrants();
+  saveGrants(flags.includes('m') && $('#cloudMemory').checked,
+             flags.includes('t') && $('#cloudTools').checked);
+}
+$('#cloudMemory').onchange = $('#cloudTools').onchange = revokeUnchecked;
+function resetCloudGrants() {
+  const flags = readGrants();
+  $('#cloudMemory').checked = flags.includes('m') && !state.ephemeralMode && $('#useMemoryCheck').checked;
+  $('#cloudTools').checked = flags.includes('t');
+  updateGrantControls();
+}
+function updateGrantControls() {
+  $('#cloudMemory').disabled = state.busy || state.ephemeralMode || !$('#useMemoryCheck').checked;
+  $('#cloudTools').disabled = state.busy;
+  $('#cloudGrantHint').textContent = state.ephemeralMode ? '临时对话仅限基础工具'
+    : !$('#useMemoryCheck').checked ? '设置中已关闭记忆' : '记忆和文件发出前会询问';
+}
 function updateZoneUI() {
   const info = selectedModelInfo();
   const mock = info?.trust_zone === 'mock';
   $('#modelLabel').textContent = !info ? '选择模型' : mock ? '离线模拟助手' : info.label.replace(/:latest$/, '');
   $('#modelSelect').parentElement.title = info ? (info.note ? `${info.label} · ${info.note}` : info.label) : '选择执行模型';
-  $('#zoneBadge').textContent = !info ? '未连接' : mock ? '本地模拟' : '本地';
+  const cloud = info?.trust_zone === 'cloud';
+  $('#zoneBadge').textContent = !info ? '未连接' : cloud ? '云端' : mock ? '本地模拟' : '本地';
+  $('#cloudHint').classList.toggle('hidden', !cloud);
+  $('#cloudDestination').textContent = cloud ? '云端 · ' + info.execution_location + ' · 默认只发本对话文字' : '';
+  resetCloudGrants();
+  $('.think-pick').classList.toggle('hidden', cloud);
+  renderOllamaStatus();
+  $('.pick.permission').classList.toggle('hidden', cloud);
   $('#locationBtn').title = info ? (info.note ? `${info.execution_location} · ${info.note}` : info.execution_location) : '选择执行模型';
   updateVisionWarn();
   resizeInput();
@@ -1865,7 +1972,7 @@ function updateOptions() {
 }
 
 function updateCompactVisibility() {
-  const show = !state.ephemeralMode && state.activeSession && state.messages.length >= 6;
+  const show = !state.ephemeralMode && state.activeSession && state.activeSession.trust_zone !== 'cloud' && state.messages.length >= 6;
   $('#compactBtn').classList.toggle('hidden', !show);
 }
 
@@ -2076,8 +2183,8 @@ function renderOllamaStatus() {
   const online = state.ollamaOnline;
   $('#ollamaPill').replaceChildren(span('', 'status-dot' + (online ? '' : ' offline')), online ? '本机在线' : '本机离线');
   $('#connectionInfo').textContent = online ? 'Ollama 已连接' : 'Ollama 未连接';
-  $('#errorBannerText').textContent = online ? '' : '本机 Ollama 未连接，可以使用离线模拟助手。';
-  $('#errorBanner').classList.toggle('hidden', online);
+  $('#errorBannerText').textContent = online ? '' : '本机 Ollama 未连接。可以使用离线模拟助手，或在设置中添加云端模型。';
+  $('#errorBanner').classList.toggle('hidden', online || selectedModelInfo()?.trust_zone === 'cloud');
 }
 
 function renderWorkspace() {
@@ -2249,10 +2356,11 @@ function renderChanges() {
 function renderModels() {
   const sel = $('#modelSelect');
   const prev = sel.value || prefs.get('model', '');
+  const previousCloud = prev.startsWith('cloud:');
   sel.replaceChildren();
   for (const m of state.models) {
     const visionTag = m.trust_zone === 'local' && modelSupportsVision(m) ? ' · 视觉' : '';
-    const label = m.trust_zone === 'local' ? `[本机] ${m.label}${visionTag}` : `[模拟] ${m.label}`;
+    const label = m.trust_zone === 'local' ? `[本机] ${m.label}${visionTag}` : m.trust_zone === "cloud" ? `[云端] ${m.label}` : `[模拟] ${m.label}`;
     sel.add(new Option(label, m.id));
   }
   if (state.activeSession && state.activeSession.model && state.models.some(m => m.id === state.activeSession.model)) {
@@ -2260,6 +2368,7 @@ function renderModels() {
   } else if (prev && state.models.some(m => m.id === prev)) {
     sel.value = prev;
   }
+  if (previousCloud && !state.activeSession && !state.models.some(m => m.id === prev)) sel.selectedIndex = -1;
   if (state.activeSession && !state.models.some(m => m.id === (state.activeSession.model || prev))) sel.selectedIndex = -1;
   updateZoneUI();
 }
@@ -2346,7 +2455,7 @@ function renderSessions() {
     const row = document.createElement('div');
     row.className = 'session-item' + (state.activeSession?.id === s.id ? ' active' : '');
     const link = button(s.title, null, () => loadSession(s.id), 'session-link');
-    link.title = s.title + ' · ' + (s.trust_zone === 'mock' ? '模拟' : '本机');
+    link.title = s.title + ' · ' + (s.trust_zone === 'cloud' ? '云端' : s.trust_zone === 'mock' ? '模拟' : '本机');
     const time = document.createElement('time');
     time.dateTime = s.updated_at;
     time.textContent = relativeTime(s.updated_at);
@@ -3355,8 +3464,16 @@ function buildApprovalCard(ev) {
   card.className = 'approval-card';
   const head = document.createElement('div');
   head.className = 'approval-head';
-  head.append(icon('shield'), '是否允许这次改动？');
+  const sharing = !!ev.share_text;
+  head.append(icon('shield'), sharing ? '允许发送到 ' + ev.cloud_site + ' 吗？'
+    : ev.cloud_site ? '允许 ' + ev.cloud_site + ' 修改本机文件吗？' : '是否允许这次改动？');
   card.append(head, span(ev.summary));
+  if (sharing) {
+    const preview = document.createElement('pre');
+    preview.className = 'cloud-preview';
+    preview.textContent = ev.share_text;
+    card.append(preview);
+  }
   if (ev.diff_preview) {
     const diff = buildDiffElement(ev.diff_preview);
     const stats = span('', 'diff-stat');
@@ -3370,14 +3487,16 @@ function buildApprovalCard(ev) {
   noteInput.maxLength = 300;
   noteInput.style.marginTop = '8px';
   noteInput.placeholder = '拒绝时可选补充意见（例如：表格多加一列备注再改）';
-  card.append(noteInput);
+  if (!ev.cloud_site) card.append(noteInput);
 
   const actions = document.createElement('div');
   actions.className = 'approval-actions';
-  const approve = button('批准并继续执行', null, () => submit('approve'), 'btn-primary btn-sm');
-  const reject = button('拒绝此改动', null, () => submit('reject'), 'btn-sm');
-  approve.append('批准并继续执行');
-  reject.append('拒绝此改动');
+  const allowText = sharing ? '允许发送' : '批准并继续执行';
+  const denyText = ev.cloud_site ? '拒绝并停止' : '拒绝此改动';
+  const approve = button(allowText, null, () => submit('approve'), 'btn-primary btn-sm');
+  const reject = button(denyText, null, () => submit('reject'), 'btn-sm');
+  approve.append(allowText);
+  reject.append(denyText);
   const hint = span('', 'field-label');
   actions.append(approve, reject, hint);
   card.append(actions);
@@ -3390,7 +3509,8 @@ function buildApprovalCard(ev) {
       await api('/api/approvals/' + ev.approval_id, {method: 'POST', body: JSON.stringify({decision, note})});
       card.replaceChildren();
       card.className = 'decision';
-      const txt = decision === 'approve' ? '已批准本次改动' : (note ? `已拒绝本次改动（意见：${note}）` : '已拒绝本次改动');
+      const txt = sharing ? (decision === 'approve' ? '已批准发送' + ev.label : '已拒绝发送')
+        : decision === 'approve' ? '已批准本次改动' : (note ? `已拒绝本次改动（意见：${note}）` : '已拒绝本次改动');
       card.append(icon(decision === 'approve' ? 'check' : 'close'), txt);
     } catch (err) {
       hint.textContent = err.message;
@@ -3495,8 +3615,11 @@ function buildTraceElement(meta, status) {
   const stats = [status === 'cancelled' ? '已停止' : '用时 ' + formatMs(m.total_ms)];
   if (m.attached_doc_count) stats.push('文档 ' + m.attached_doc_count + ' 份');
   if (m.attached_image_count) stats.push('图片 ' + m.attached_image_count + ' 张');
-  if (tools.length) stats.push('使用 ' + tools.length + ' 次工具');
-  if (cited.length) stats.push('引用 ' + cited.length + ' 条记忆');
+  const toolCount = m.cloud ? m.tool_calls : tools.length;
+  const memoryCount = m.cloud ? m.memory_recalled_count : cited.length;
+  if (toolCount) stats.push('使用 ' + toolCount + ' 次工具');
+  if (memoryCount) stats.push('引用 ' + memoryCount + ' 条记忆');
+  if (m.cloud && (toolCount || memoryCount)) stats.push('后续消息不携带本轮及更早内容');
   summary.append(stats.join(' · '), icon('next'));
   details.append(summary);
 
@@ -3567,7 +3690,7 @@ function buildTraceElement(meta, status) {
     detail.append(noMem);
   }
 
-  if (meta.run_id && !state.ephemeralMode) {
+  if (meta.run_id && !m.cloud && !state.ephemeralMode) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'btn-sm';
@@ -3929,7 +4052,9 @@ function renderMessages() {
 }
 
 function showConversation(title, ephemeral, position) {
+  confirmedCloudChat = '';
   state.ephemeralMode = ephemeral;
+  resetCloudGrants();
   $('#sessionTitle').textContent = title;
   $('#sessionTitle').title = title;
   $('#ephemeralBanner').classList.toggle('hidden', !ephemeral);
@@ -4024,6 +4149,7 @@ async function refreshBootstrap(keepSession = true) {
   $('#appVersionBadge').textContent = state.appVersion || 'v—';
   $('#appVersionFoot').textContent = state.appVersion ? `Ecphory ${state.appVersion}` : 'Ecphory';
   state.safeMode = Boolean(data.safe_mode);
+  $('#cloudOpen').disabled = state.safeMode;
   $('#safeModeBanner').classList.toggle('hidden', !state.safeMode);
   document.title = state.safeMode ? 'Ecphory · 安全隔离模式' : 'Ecphory';
   if (state.safeMode) {
@@ -4670,6 +4796,7 @@ async function showAuditModal(runId) {
 
 function setBusy(busy) {
   state.busy = busy;
+  updateGrantControls();
   $('#sendBtn').classList.toggle('hidden', busy);
   $('#stopBtn').classList.toggle('hidden', !busy);
   for (const id of ['modelSelect','newNormalBtn','newEphemeralBtn','quickTemp','compactBtn','exitEphemeralBtn',
@@ -4772,6 +4899,132 @@ function openChanges() {
   openDrawer('ws');
   $('#changeHistoryList').parentElement.scrollIntoView({block:'start'});
 }
+const cloudDialog = $('#cloudDialog'), cloudForm = $('#cloudForm');
+let cloudPresets = {}, cloudPending = false, confirmedCloudChat = '';
+function cloudStatus(text) { $('#cloudStatus').textContent = text; }
+function clearCloudChoices() {
+  $('#cloudChoices').replaceChildren();
+  $('#cloudChoices').classList.add('hidden');
+  cloudStatus('');
+}
+function cloudChange() {
+  clearCloudChoices();
+  const p = cloudPresets[$('#cloudProvider').value];
+  $('#cloudBase').value = p?.url || '';
+  $('#cloudBase').readOnly = !!p;
+  $('#cloudKey').value = $('#cloudName').value = $('#cloudModel').value = '';
+  cloudStatus('');
+}
+function useCloud(id) {
+  if (state.busy || cloudPending) return;
+  $('#modelSelect').value = id;
+  $('#modelSelect').dispatchEvent(new Event('change'));
+  if ($('#modelSelect').value !== id) return;
+  cloudDialog.close();
+  $('#settingsDialog').close();
+  input.focus();
+}
+async function cloudRefresh(reset) {
+  const data = await (await api('/api/cloud')).json();
+  if (reset) {
+    cloudPresets = data.presets;
+    const select = $('#cloudProvider');
+    select.replaceChildren(...Object.entries(data.presets).map(([id,p]) => new Option(p.label,id)),
+      new Option('自定义 · OpenAI 兼容','custom'));
+    $('#cloudSave').disabled = !data.can_save;
+    $('#cloudLocal').textContent = state.ollamaOnline ? '已连接' : '未连接';
+    cloudChange();
+  }
+  const list = $('#cloudList');
+  list.replaceChildren();
+  if (data.unreadable) list.append(span('部分密钥无法解密，请核对 Windows 账户。','field-label'));
+  for (const p of data.profiles) {
+    const row = document.createElement('div');
+    row.className = 'cloud-entry';
+    const name = span((p.name || data.presets[p.provider]?.label || '自定义') + ' · ' + p.model);
+    name.append(span(new URL(p.url).host + (p.saved ? ' · 已加密' : ' · 仅本次运行'),'field-label'));
+    const use = document.createElement('button'), del = document.createElement('button');
+    use.className = del.className = 'btn-sm';
+    use.textContent = '使用';
+    use.onclick = () => useCloud(p.id);
+    del.textContent = '移除';
+    del.onclick = async () => {
+      if (cloudPending || state.busy || !confirm('移除本机配置和密钥？旧对话仍能查看，但不能再通过该配置续聊。')) return;
+      try {
+        await api('/api/cloud/' + encodeURIComponent(p.id), {method:'DELETE'});
+        await cloudRefresh(false);
+        cloudStatus('已移除。');
+      } catch(err) {cloudStatus(err.message);}
+    };
+    row.append(name,use,del);
+    list.append(row);
+  }
+  const current = $('#modelSelect').value;
+  const result = await (await api('/api/models/detail')).json();
+  state.models = result.models;
+  renderModels();
+  if (current && !state.models.some(m => m.id === current)) {
+    $('#modelSelect').selectedIndex = -1;
+    updateZoneUI();
+  }
+}
+async function openCloud() {
+  if (cloudPending || state.safeMode || state.busy) return notice('请在普通模式且对话空闲时管理模型。');
+  cloudForm.reset();
+  $('#cloudList').replaceChildren();
+  cloudDialog.showModal();
+  cloudStatus('正在读取本机设置…');
+  try { await cloudRefresh(true); } catch(err) { cloudStatus(err.message); }
+}
+$('#cloudOpen').onclick = openCloud;
+$('#cloudProvider').onchange = cloudChange;
+$('#cloudBase').oninput = () => { $('#cloudKey').value = ''; clearCloudChoices(); };
+$('#cloudKey').oninput = clearCloudChoices;
+$('#cloudModel').oninput = () => cloudStatus('');
+$('#cloudChoices').onchange = () => { $('#cloudModel').value = $('#cloudChoices').value; cloudStatus(''); };
+$('#cloudFetch').onclick = () => cloudApply('list');
+$('#cloudClose').onclick = () => cloudDialog.close();
+cloudDialog.onclose = () => { cloudForm.reset(); $('#cloudKey').value = ''; cloudStatus(''); };
+async function cloudApply(test) {
+  const list = test === 'list';
+  if (state.busy || cloudPending) return;
+  if (list ? !$('#cloudBase').reportValidity() || !$('#cloudKey').reportValidity() : !cloudForm.reportValidity()) return;
+  const body = {
+    provider:$('#cloudProvider').value, base_url:$('#cloudBase').value.trim(),
+    model:list ? 'list' : $('#cloudModel').value.trim(), name:$('#cloudName').value.trim(),
+    api_key:$('#cloudKey').value.trim()
+  };
+  if (test && !confirm('将向 ' + body.base_url + (list ? ' 发送 API Key 来查询模型列表。继续吗？' : ' 发送 API Key 和固定测试文本，可能计费。继续吗？'))) return;
+  cloudPending = true;
+  for (const field of cloudForm.elements) if (field.id !== 'cloudSave') field.disabled = true;
+  cloudStatus(list ? '正在读取…' : test ? '正在测试…' : '正在添加…');
+  try {
+    if (list) {
+      const data = await (await api('/api/cloud/models', {method:'POST',body:JSON.stringify(body)})).json();
+      if (!cloudDialog.open) return;
+      const choices = $('#cloudChoices');
+      choices.replaceChildren(new Option('选择聊天模型',''),...data.models.map(m => new Option(m,m)));
+      choices.classList.remove('hidden');
+      cloudStatus('已读取服务商列表。部分模型不支持文字聊天，建议测试后再添加。');
+      return;
+    }
+    const url = test ? '/api/cloud/test' : '/api/cloud?save=' + $('#cloudSave').checked;
+    await api(url,{method:'POST',body:JSON.stringify(body)});
+    if (test) cloudStatus('连接成功，已收到模型回复。');
+    else {
+      $('#cloudKey').value = '';
+      await cloudRefresh(false);
+      cloudStatus('模型已添加，点击上方「使用」即可切换。');
+    }
+  } catch (err) { cloudStatus(err.message); }
+  finally {
+    cloudPending = false;
+    for (const field of cloudForm.elements) if (field.id !== 'cloudSave') field.disabled = false;
+  }
+}
+$('#cloudTest').onclick = () => cloudApply(true);
+cloudForm.onsubmit = e => { e.preventDefault(); cloudApply(false); };
+
 function openSettings() {
   root.classList.remove('sidebar-force-open');
   $('#settingsDialog').showModal();
@@ -4979,11 +5232,12 @@ $('#openWorkspaceTabBtn').onclick = () => toggleDrawer('Ws');
 $('#openMenu').onclick = e => menu(e.currentTarget, fileOptions);
 $('#workspaceBarInfo').onclick = e => menu(e.currentTarget, fileOptions, '当前项目');
 $('#locationBtn').onclick = e => menu(e.currentTarget, [
+  {label:'管理云端模型', icon:'monitor', run:openCloud},
   {label: '重新检测本机模型', icon:'monitor', run: () => $('#retryModelsBtn').click()},
   toolOption, memoryOption,
 ], selectedModelInfo()?.execution_location || '本机');
 $('#filterBtn').onclick = e => menu(e.currentTarget,
-  [['all','全部对话'],['local','本机模型'],['mock','离线模拟']].map(([key,label]) => ({
+  [['all','全部对话'],['local','本机模型'],['cloud','云端模型'],['mock','离线模拟']].map(([key,label]) => ({
     label, checked:key === filter, run:() => { filter = key; renderSessions(); },
   })), '显示');
 $('#threadMenu').onclick = e => {
@@ -5830,20 +6084,22 @@ $('#tableExportCsvBtn').onclick = () => runTableAnalysis('csv');
 
 $('#modelSelect').onchange = () => {
   const info = selectedModelInfo();
-  if (info && state.activeSession && state.messages.length && state.activeSession.trust_zone !== info.trust_zone) {
-    const ok = confirm('不同执行环境（本机模型与模拟模式）之间禁止共用历史上下文。是否新建一个空白对话再切换？');
+  if (info && ((state.activeSession && (state.activeSession.trust_zone !== info.trust_zone ||
+      (info.trust_zone === 'cloud' && state.activeSession.model !== info.id))) ||
+      (info.trust_zone === 'cloud' && (state.activeNotebook || state.pendingAttachments.length)))) {
+    const ok = confirm('不同服务不能共享历史。切换会新建空白对话，移除待发附件并保留输入框中的文字。继续吗？');
     if (ok) {
       const draft = input.value;
-      const draftAtts = [...state.pendingAttachments];
+      const draftAtts = info.trust_zone === 'cloud' ? [] : [...state.pendingAttachments];
       startNewConversation(state.ephemeralMode);
       state.pendingAttachments = draftAtts;
       renderAttachTray();
       setInput(draft);
-    } else $('#modelSelect').value = state.activeSession.model || '';
+    } else $('#modelSelect').value = state.activeSession?.model || prefs.get('model','');
   }
   const chosen = selectedModelInfo();
   if (chosen) {
-    prefs.set('model', chosen.id);
+    if (chosen.trust_zone !== 'cloud') prefs.set('model', chosen.id);
     if (chosen.note) notice(chosen.note);
   }
   updateZoneUI();
@@ -5934,6 +6190,30 @@ $('#chatForm').onsubmit = async e => {
   const modelInfo = selectedModelInfo();
   if (!modelInfo) return;
 
+  const cloud = modelInfo.trust_zone === 'cloud';
+  const grantMemory = cloud && !$('#cloudMemory').disabled && $('#cloudMemory').checked;
+  const grantTools = cloud && $('#cloudTools').checked;
+  const scope = grantTools ? JSON.stringify([state.ephemeralMode ? null : state.workspace?.workspace_dir,
+    getEnabledTools(), $('#maxToolCallsSelect').value]) : '';
+  if (cloud) {
+    if (state.activeNotebook || attachedSnapshot.length || $('#onceInput').value.trim()) {
+      notice('云端暂不支持附件，请先退出笔记本、移除附件和临时指令。');
+      return;
+    }
+    const flags = readGrants();
+    if (!state.activeSession || confirmedCloudChat !== state.activeSession.id ||
+        (grantMemory && !flags.includes('m')) ||
+        (grantTools && (!flags.includes('t') || scope !== confirmedToolScope))) {
+      const question = '将本条消息和此云端对话的近期文字发送到 ' + modelInfo.execution_location +
+        '（' + modelInfo.label + '）。服务商可能计费和保留内容。' +
+        (grantMemory ? '\n本对话可参考长期记忆，发送前请核对内容。不会自动写入记忆。' : '') +
+        (grantTools ? '\n本对话可使用已启用的计算、时间、文本分析和计划工具，结果自动返回。' +
+          (state.ephemeralMode ? '' : '\n允许在本机检索工作区，发送文件结果或改动文件前会逐次询问。\n工作区 ' +
+            (state.workspace?.workspace_dir || '默认工作区')) + '\n工具可能产生多次请求。' : '') +
+        (grantMemory || grantTools ? '\n授权仅在本对话有效，可随时取消勾选。涉及记忆或工具结果的回复不会自动带入后续消息。' : '') + '\n是否继续？';
+      if (!confirm(question)) return;
+    }
+  }
   const hasImages = attachedSnapshot.some(a => a.kind === 'image');
   const displayContent = content || (
     hasImages && attachedSnapshot.every(a => a.kind === 'image')
@@ -5961,6 +6241,13 @@ $('#chatForm').onsubmit = async e => {
     timeout_s: Number($('#timeoutSelect').value),
   };
 
+  if (cloud) Object.assign(payload, {
+    cloud_consent:modelInfo.id, cloud_memory:grantMemory, cloud_tools:grantTools,
+    use_memory:grantMemory, think:false, task_scope:grantMemory ? payload.task_scope : null,
+    approval_mode:'suggest', enabled_tools:grantTools ? payload.enabled_tools : [],
+    max_tool_calls:grantTools ? payload.max_tool_calls : 0,
+    workspace_dir:grantTools && !state.ephemeralMode ? payload.workspace_dir : null,
+  });
   closePopup();
   const wasHome = root.classList.contains('home');
   root.classList.remove('home');
@@ -6012,6 +6299,7 @@ $('#chatForm').onsubmit = async e => {
         if (!line.trim()) continue;
         const ev = JSON.parse(line);
         if (ev.type === 'run_started') {
+          if (cloud) confirmedCloudChat = ev.session_id;
           state.activeRunId = ev.run_id;
           state.activeSession = {
             id: ev.session_id,
@@ -6022,7 +6310,12 @@ $('#chatForm').onsubmit = async e => {
             model: ev.model,
           };
           $('#sessionTitle').textContent = $('#sessionTitle').title = ev.session_title;
-          if (!ev.ephemeral) rememberPage(ev.session_id);
+          if (cloud) {
+            confirmedToolScope = scope;
+            saveGrants(grantMemory && $('#useMemoryCheck').checked, grantTools);
+            resetCloudGrants();
+          }
+          if (!ev.ephemeral && !cloud) rememberPage(ev.session_id);
         } else if (ev.type === 'context_ready') {
           updateBudget(ev, ev.cited_memories);
         } else if (ev.type === 'status') {
@@ -6056,6 +6349,7 @@ $('#chatForm').onsubmit = async e => {
           ui.textNode.append(ev.text);
         } else if (ev.type === 'done') {
           finished = true;
+          if (cloud && !ev.ephemeral) rememberPage(ev.session_id);
           userUiMsg.id = ev.user_message_id;
           const metadata = {
             run_id: ev.run_id, cited_memories: ev.cited_memories, cited_sources: ev.cited_sources || [],
@@ -6077,8 +6371,10 @@ $('#chatForm').onsubmit = async e => {
           document.querySelectorAll('.msg-actions button[title="重新生成"]').forEach(b => b.remove());
           if (responseText) ui.wrap.append(messageActions(reply, true));
           updateCompactVisibility();
+          if (cloud && ev.metrics?.truncated) notice('回复达到输出上限，请缩小问题范围或增加输出预算。');
           let skipExtReason = '';
-          if (ev.ephemeral) skipExtReason = '临时对话不写入长期记忆';
+          if (cloud) skipExtReason = '云端对话不提取本机记忆';
+          else if (ev.ephemeral) skipExtReason = '临时对话不写入长期记忆';
           else if (ev.status !== 'completed') skipExtReason = '本轮回复未完整结束';
           else if (!$('#useMemoryCheck').checked) skipExtReason = '已关闭参考与记忆功能';
           else if (getMemoryMode() === 'manual') skipExtReason = '当前为仅手动添加模式';
@@ -6102,6 +6398,14 @@ $('#chatForm').onsubmit = async e => {
         } else if (ev.type === 'error') {
           finished = true;
           preserveInput = Boolean(ev.preserve_input);
+          if (cloud && ev.discarded_session && state.activeSession?.id === ev.discarded_session) {
+            saveGrants(false, false);
+            state.activeSession = null;
+            resetCloudGrants();
+            confirmedCloudChat = '';
+            $('#sessionTitle').textContent = $('#sessionTitle').title = state.ephemeralMode ? '临时对话' : '新对话';
+            rememberPage(null);
+          }
           ui.textNode.append(span(ev.error, 'error-note'));
         }
         scrollChatBottom();
